@@ -458,9 +458,6 @@ test.describe('touch reordering', () => {
     }
     const first = page.getByRole('button', { name: 'Open note: Touch one' });
     const second = page.getByRole('button', { name: 'Open note: Touch two' });
-    // Some mobile browsers emit contextmenu during a long press; it must not interrupt dragging.
-    await first.evaluate(card => card.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2 })));
-    await expect(page.getByRole('menu', { name: 'Note actions' })).toHaveCount(0);
     const from = await first.boundingBox();
     const to = await second.boundingBox();
     // Start below the pin control: on narrow cards it covers the card's center.
@@ -469,6 +466,8 @@ test.describe('touch reordering', () => {
     const destination = { x: to!.x + 20, y: to!.y + to!.height - 20 };
     const client = await page.context().newCDPSession(page);
     await client.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] });
+    // Older browsers send a plain MouseEvent during the long press, without a pointerType.
+    await first.evaluate(card => card.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2 })));
     await page.waitForTimeout(500);
     await expect(page.getByRole('menu', { name: 'Note actions' })).toHaveCount(0);
     for (let step = 1; step <= 5; step++) {
@@ -492,15 +491,18 @@ test.describe('touch reordering', () => {
     await first.tap({ position: { x: 20, y: held!.height - 20 } });
     await expect(page.getByRole('dialog', { name: 'Edit note' })).toBeVisible();
   });
+});
 
-  test('does not open note actions on a touchscreen with a desktop-sized viewport', async ({ page }) => {
-    await page.setViewportSize({ width: 1280, height: 800 });
+test.describe('touch-capable desktop', () => {
+  test.use({ hasTouch: true, viewport: { width: 1280, height: 800 } });
+
+  test('opens note actions with a mouse right-click', async ({ page }) => {
     await page.goto('/');
     await page.getByRole('button', { name: 'New note' }).click();
     await page.getByRole('textbox', { name: 'Title' }).fill('Hybrid touch note');
     await page.getByRole('button', { name: 'Close note' }).click();
     await page.getByRole('button', { name: 'Open note: Hybrid touch note' }).click({ button: 'right' });
-    await expect(page.getByRole('menu', { name: 'Note actions' })).toHaveCount(0);
+    await expect(page.getByRole('menu', { name: 'Note actions' })).toBeVisible();
   });
 });
 

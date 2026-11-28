@@ -201,6 +201,7 @@ function NoteCard({ note, sync, uploading, onCardClick, onPin, onContextMenu, dr
   onPointerDown: (event: React.PointerEvent<HTMLButtonElement>) => void;
   onKeyDown: (event: React.KeyboardEvent<HTMLButtonElement>) => void;
 }) {
+  const touchPress = useRef(false);
   const image = note.images[0];
   const titleParts = linkParts(note.title);
   // CSS line-clamping alone still lays out/exposes the entire document. Keep
@@ -226,9 +227,23 @@ function NoteCard({ note, sync, uploading, onCardClick, onPin, onContextMenu, dr
     'data-note-id': note.id,
     'aria-label': `Open note: ${label}`,
     'aria-describedby': sync ? `note-sync-${note.id}` : undefined,
-    title: 'Drag to reorder · arrow keys to move', onClick: onCardClick, onPointerDown,
-    onContextMenu: (event: React.MouseEvent<HTMLButtonElement>) => { event.preventDefault(); if (navigator.maxTouchPoints === 0) {onContextMenu(note, event);} },
-    onDragStart: (event: React.DragEvent<HTMLButtonElement>) => event.preventDefault(), onKeyDown,
+    title: 'Drag to reorder · arrow keys to move', onClick: onCardClick,
+    onPointerDown: (event: React.PointerEvent<HTMLButtonElement>) => {
+      touchPress.current = event.pointerType === 'touch';
+      onPointerDown(event);
+    },
+    onContextMenu: (event: React.MouseEvent<HTMLButtonElement>) => {
+      event.preventDefault();
+      // Some browsers send a plain MouseEvent for a touch long-press.
+      const native = event.nativeEvent;
+      const fromTouch = 'pointerType' in native ? native.pointerType === 'touch' : touchPress.current;
+      if (!fromTouch) {onContextMenu(note, event);}
+    },
+    onDragStart: (event: React.DragEvent<HTMLButtonElement>) => event.preventDefault(),
+    onKeyDown: (event: React.KeyboardEvent<HTMLButtonElement>) => {
+      touchPress.current = false;
+      onKeyDown(event);
+    },
   };
   return <li data-item-id={note.id} {...props(styles.noteItem, dropTarget && styles.dropTarget)}>
     {hasLinks || note.audio.length > 0 ? <div {...props(styles.noteCard, styles[note.color], dropTarget && styles.dragPlaceholder)}>
