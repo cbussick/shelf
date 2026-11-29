@@ -13,7 +13,7 @@ export type LocalNote = Omit<Note, 'images' | 'audio' | 'version'> & { images: A
 const localImageSchema = imageSchema.extend({ url: z.string(), blobId: z.string().optional() });
 const localAudioSchema = audioSchema.extend({ url: z.string(), blobId: z.string().optional() });
 const localNoteSchema = noteSchema.omit({ images: true, audio: true, version: true, position: true }).extend({ images: z.array(localImageSchema).max(6), audio: z.array(localAudioSchema).default([]), version: z.number().int().nonnegative(), position: z.number().int().default(0) });
-const outboxSchema = z.object({ noteId: z.uuid(), type: z.enum(['save', 'delete']), expectedVersion: z.number().int().nonnegative(), mutationId: z.uuid(), createId: z.uuid().optional(), editorSession: z.string().optional(), error: z.string().max(4000).optional() });
+const outboxSchema = z.object({ noteId: z.uuid(), type: z.enum(['save', 'delete']), expectedVersion: z.number().int().nonnegative(), mutationId: z.uuid(), createId: z.uuid().optional(), retirementVersion: z.number().int().nonnegative().optional(), editorSession: z.string().optional(), error: z.string().max(4000).optional() });
 const parseNote = (value: unknown) => localNoteSchema.parse(value);
 const parseOperation = (value: unknown) => outboxSchema.parse(value);
 const parseOptionalNote = (value: unknown) => value === undefined ? undefined : parseNote(value);
@@ -277,7 +277,11 @@ export async function saveLocalNote(value: {
   for (const image of current?.images ?? []) {if (image.blobId && !reconciledImages.some(item => item.id === image.id)) {await transaction.objectStore('blobs').delete(image.blobId);}}
   await notes.put(note);
   if (value.shareId) {await transaction.objectStore('meta').put(id, `share:${value.shareId}`);}
-  await outbox.put({ noteId: id, type: 'save', expectedVersion, createId: existingOperation?.createId ?? existingOperation?.mutationId, mutationId: crypto.randomUUID(), editorSession: value.editorSession });
+  // A stale v0 editor may checkpoint after another tab queued (but hasn't
+  // dispatched) retirement. Its text is owed a fork, not the original UUID.
+  const retirementVersion = existingOperation?.type === 'delete' && value.version === 0
+    ? existingOperation.expectedVersion : existingOperation?.retirementVersion;
+  await outbox.put({ noteId: id, type: 'save', expectedVersion, retirementVersion, createId: existingOperation?.createId ?? existingOperation?.mutationId, mutationId: crypto.randomUUID(), editorSession: value.editorSession });
   await transaction.objectStore('meta').put(true, 'initialized');
   await transaction.done;
   return note;
@@ -293,7 +297,7 @@ export async function updateBoardField(id: string, field: { pinned: boolean } | 
   const current = parseOptionalNote(await notes.get(id));
   if (current && ('pinned' in field ? current.pinned !== field.pinned : current.color !== field.color)) {
     const pending = parseOptionalOperation(await outbox.get(id));
-    const operation = { noteId: id, type: 'save', expectedVersion: pending?.expectedVersion ?? current.version, createId: pending?.createId ?? pending?.mutationId, mutationId: crypto.randomUUID() };
+    const operation = { noteId: id, type: 'save', expectedVersion: pending?.expectedVersion ?? current.version, createId: pending?.createId ?? pending?.mutationId, retirementVersion: pending?.retirementVersion, mutationId: crypto.randomUUID() };
     await notes.put({ ...current, ...field, updatedAt: new Date().toISOString() });
     await outbox.put(operation);
   }
@@ -354,7 +358,7 @@ async function acknowledgeDelete(database: IDBPDatabase<LocalDatabase>, id: stri
   const outbox = tx.objectStore('outbox');
   const latest = parseOptionalOperation(await outbox.get(id));
   if (latest?.mutationId === mutationId) {
-    if (matchedCreate) {await outbox.put({ ...latest, expectedVersion: 1 });}
+    if (matchedCreate) {await outbox.put(latest.retirementVersion === undefined ? { ...latest, expectedVersion: 1 } : { ...latest, retirementVersion: 1 });}
     else {await outbox.delete(id);}
   }
   await tx.objectStore('meta').delete('activePull');
@@ -406,10 +410,16 @@ export async function syncNotes(onProgress?: () => Promise<void>, onUploadChange
     const entry = parseOptionalOperation(rawEntry);
     if (!entry) {continue;}
     const note = parseOptionalNote(rawNote);
+    let serverNote: Note | undefined;
     try {
       if (entry.error && (typeof navigator === 'undefined' || navigator.onLine)) { await recordSyncError(entry); await onProgress?.(); }
-      if (entry.type === 'delete') {
-        await api.deleteNote(entry.noteId, entry.expectedVersion);
+      if (entry.type === 'delete' || entry.retirementVersion !== undefined) {
+        await api.deleteNote(entry.noteId, entry.retirementVersion ?? entry.expectedVersion);
+        if (entry.type === 'delete') {
+          await acknowledgeDelete(await getDatabase(), entry.noteId, entry.mutationId);
+          await onProgress?.(); continue;
+        }
+        // Retirement succeeded. Publish the later save under a fresh ID below.
       } else if (note) {
         const images = await uploadMedia(database, note.images), audio = await uploadMedia(database, note.audio);
         const files = images.uploads.map(({attachment, blob}) => new File([blob], attachment.alt || 'image', {type: attachment.mimeType}));
@@ -458,91 +468,87 @@ export async function syncNotes(onProgress?: () => Promise<void>, onUploadChange
         await removeBlobs(note);
         await onProgress?.();
         continue;
+      } else {
+        await acknowledgeDelete(await getDatabase(), entry.noteId, entry.mutationId);
+        await onProgress?.(); continue;
+      }
+    } catch (error) {
+      if (!(error instanceof ApiError && error.status === 409)) {
+        await reportSyncFailure(entry, error, onProgress);
+        if (error instanceof ApiError && (error.status === 0 || error.status === 401)) {
+          connection = error.status === 0 ? 'offline' : 'unauthorized'; break;
+        }
+        throw error;
+      }
+      const reply = errorResponseSchema.safeParse(error.body);
+      serverNote = reply.success ? reply.data.note : undefined;
+      if (entry.type === 'delete' || entry.retirementVersion !== undefined) {
+        const matched = (entry.retirementVersion ?? entry.expectedVersion) === 0 && entry.createId !== undefined && reply.success &&
+          reply.data.createId === entry.createId && serverNote?.id === entry.noteId && serverNote.version === 1;
+        if (matched || entry.type === 'delete') {
+          await acknowledgeDelete(await getDatabase(), entry.noteId, entry.mutationId, matched);
+          if (matched) {queuedIds.push(entry.noteId);} else {conflict = true;}
+          continue;
+        }
+        // A foreign edit won. Fork the newer local text, keep the server original.
+      }
+    }
+    conflict = true;
+    // Copy the latest local edit. Preparing a copy can fetch bytes; validate
+    // its mutation again before publishing so an intervening write wins.
+    while (true) {
+      database = await getDatabase();
+      const operation = parseOptionalOperation(await database.get('outbox', entry.noteId));
+      const latest = parseOptionalNote(await database.get('notes', entry.noteId));
+      if (operation?.type !== 'save' || !latest) {break;}
+      if (operation.retirementVersion !== undefined && entry.retirementVersion === undefined) {queuedIds.push(entry.noteId); break;}
+      let copy: Awaited<ReturnType<typeof cloneAsConflict>>;
+      try { copy = await cloneAsConflict(latest); }
+      catch (error) {
+        if (error instanceof ApiError && (error.status === 0 || error.status === 401)) {
+          await reportSyncFailure(operation, error, onProgress);
+          connection = error.status === 0 ? 'offline' : 'unauthorized';
+          break syncEntries;
+        }
+        database = await getDatabase();
+        const currentOperation = parseOptionalOperation(await database.get('outbox', entry.noteId));
+        // A removal can reclaim a blob while copying waits for a fetch.
+        // If its owner changed, prepare the newer edit instead of failing.
+        if (currentOperation?.mutationId !== operation.mutationId) {continue;}
+        await reportSyncFailure(operation, error, onProgress);
+        throw error;
       }
       database = await getDatabase();
-      await acknowledgeDelete(database, entry.noteId, entry.mutationId);
-      await onProgress?.();
-    } catch (error) {
-      if (error instanceof ApiError && error.status === 409 && note && entry.type === 'save') {
-        conflict = true;
-        const parsed = errorResponseSchema.safeParse(error.body);
-        const serverNote = parsed.success ? parsed.data.note : undefined;
-        // Copy the latest local edit, not the snapshot sent by the failed PUT.
-        // Preparing a copy can fetch bytes; validate its mutation again before
-        // committing so an intervening edit/deletion is never overwritten.
-        while (true) {
-          database = await getDatabase();
-          const operation = parseOptionalOperation(await database.get('outbox', entry.noteId));
-          const latest = parseOptionalNote(await database.get('notes', entry.noteId));
-          if (operation?.type !== 'save' || !latest) {break;}
-          let copy: Awaited<ReturnType<typeof cloneAsConflict>>;
-          try { copy = await cloneAsConflict(latest); }
-          catch (error) {
-            if (error instanceof ApiError && (error.status === 0 || error.status === 401)) {
-              await reportSyncFailure(operation, error, onProgress);
-              connection = error.status === 0 ? 'offline' : 'unauthorized';
-              break syncEntries;
-            }
-            database = await getDatabase();
-            const currentOperation = parseOptionalOperation(await database.get('outbox', entry.noteId));
-            // A removal can reclaim a blob while copying waits for a fetch.
-            // If its owner changed, prepare the newer edit instead of failing.
-            if (currentOperation?.mutationId !== operation.mutationId) {continue;}
-            await reportSyncFailure(operation, error, onProgress);
-            throw error;
-          }
-          database = await getDatabase();
-          const transaction = database.transaction(['notes', 'outbox', 'blobs', 'meta'], 'readwrite');
-          const currentOperation = parseOptionalOperation(await transaction.objectStore('outbox').get(entry.noteId));
-          if (currentOperation?.mutationId !== operation.mutationId) { await transaction.done; continue; }
-          await transaction.objectStore('meta').delete('activePull');
-          for (const attachment of copy.blobs) {await transaction.objectStore('blobs').put(attachment.blob, attachment.blobId);}
-          await transaction.objectStore('outbox').delete(entry.noteId);
-          for (const audio of latest.audio) {if (!serverNote?.audio.some(attachment => attachment.id === audio.id)) {
-            for (const key of audioBlobKeys(audio)) {await transaction.objectStore('blobs').delete(key);}
-          }}
-          if (serverNote) {await transaction.objectStore('notes').put(serverNote);}
-          else {await transaction.objectStore('notes').delete(entry.noteId);}
-          await transaction.objectStore('notes').put(copy.note);
-          await transaction.objectStore('outbox').put({ ...copy.operation, editorSession: operation.editorSession });
-          const meta = transaction.objectStore('meta');
-          if (operation.editorSession) {await meta.put({ id: copy.note.id, attachments: copy.attachmentIds }, redirectKey(operation.editorSession, entry.noteId));}
-          // A share receipt follows the durable local work, not the remote
-          // original. Existing receipts are keyed by share ID (including ones
-          // created before upgrade), so visit only that namespace on a fork.
-          let receipt = await meta.openCursor(IDBKeyRange.bound('share:', 'share:\uffff'));
-          while (receipt) {
-            if (receipt.value === entry.noteId && typeof receipt.key === 'string') {
-              await meta.put({ id: copy.note.id, attachments: copy.attachmentIds }, redirectKey(receipt.key, entry.noteId));
-              await receipt.update(copy.note.id);
-            }
-            receipt = await receipt.continue();
-          }
-          await transaction.done;
-          await removeBlobs(latest);
-          conflictCopies[entry.noteId] = copy.note.id;
-          missingAttachments.push(...copy.missingAttachments);
-          await onProgress?.();
-          break;
+      const transaction = database.transaction(['notes', 'outbox', 'blobs', 'meta'], 'readwrite');
+      const currentOperation = parseOptionalOperation(await transaction.objectStore('outbox').get(entry.noteId));
+      if (currentOperation?.mutationId !== operation.mutationId) {await transaction.done; continue;}
+      await transaction.objectStore('meta').delete('activePull');
+      for (const attachment of copy.blobs) {await transaction.objectStore('blobs').put(attachment.blob, attachment.blobId);}
+      await transaction.objectStore('outbox').delete(entry.noteId);
+      for (const audio of latest.audio) {if (!serverNote?.audio.some(attachment => attachment.id === audio.id)) {
+        for (const key of audioBlobKeys(audio)) {await transaction.objectStore('blobs').delete(key);}
+      }}
+      if (serverNote) {await transaction.objectStore('notes').put(serverNote);}
+      else {await transaction.objectStore('notes').delete(entry.noteId);}
+      await transaction.objectStore('notes').put(copy.note);
+      await transaction.objectStore('outbox').put({ ...copy.operation, editorSession: operation.editorSession });
+      const meta = transaction.objectStore('meta');
+      if (operation.editorSession) {await meta.put({ id: copy.note.id, attachments: copy.attachmentIds }, redirectKey(operation.editorSession, entry.noteId));}
+      // A share receipt follows the durable local work, not the remote original.
+      let receipt = await meta.openCursor(IDBKeyRange.bound('share:', 'share:\uffff'));
+      while (receipt) {
+        if (receipt.value === entry.noteId && typeof receipt.key === 'string') {
+          await meta.put({ id: copy.note.id, attachments: copy.attachmentIds }, redirectKey(receipt.key, entry.noteId));
+          await receipt.update(copy.note.id);
         }
-        continue;
+        receipt = await receipt.continue();
       }
-      if (error instanceof ApiError && error.status === 409 && entry.type === 'delete') {
-        conflict = true;
-        const reply = errorResponseSchema.safeParse(error.body);
-        // Acknowledge our own first PUT on behalf of its still-pending DELETE.
-        // The retry is a normal version-1 compare/delete: a later edit still wins.
-        const matched = entry.expectedVersion === 0 && entry.createId !== undefined && reply.success &&
-          reply.data.createId === entry.createId && reply.data.note?.id === entry.noteId && reply.data.note.version === 1;
-        await acknowledgeDelete(await getDatabase(), entry.noteId, entry.mutationId, matched);
-        continue;
-      }
-      await reportSyncFailure(entry, error, onProgress);
-      if (error instanceof ApiError && (error.status === 0 || error.status === 401)) {
-        connection = error.status === 0 ? 'offline' : 'unauthorized';
-        break;
-      }
-      throw error;
+      await transaction.done;
+      await removeBlobs(latest);
+      conflictCopies[entry.noteId] = copy.note.id;
+      missingAttachments.push(...copy.missingAttachments);
+      await onProgress?.();
+      break;
     }
   }
 

@@ -17,8 +17,10 @@ Delete == /\ del = "sent" /\ UNCHANGED <<server,put,foreign,later,pending,copy>>
 Retry == /\ del = "retry1" /\ UNCHANGED <<put,foreign,later,pending,copy>>
          /\ IF server = "own1" \/ Protocol = "force" THEN /\ server' = "absent" /\ retired' = TRUE /\ del' = "removed"
             ELSE /\ del' = "cancelled" /\ UNCHANGED <<retired,server>>
-Edit == /\ del = "removed" /\ ~later /\ later' = TRUE /\ pending' = TRUE /\ UNCHANGED <<server,retired,put,del,foreign,copy>>
-Recover == /\ pending /\ retired /\ ~copy /\ copy' = TRUE /\ pending' = FALSE /\ UNCHANGED <<server,retired,put,del,foreign,later>>
+Edit == /\ del \in {"sent","retry1","removed"} /\ ~later /\ later' = TRUE /\ pending' = TRUE
+        /\ del' = (IF Protocol = "replaceDebt" /\ del = "sent" THEN "cancelled" ELSE del)
+        /\ UNCHANGED <<server,retired,put,foreign,copy>>
+Recover == /\ pending /\ del \in {"removed","cancelled"} /\ ~copy /\ copy' = TRUE /\ pending' = FALSE /\ UNCHANGED <<server,retired,put,del,foreign,later>>
 Next == Delete \/ Create \/ Remote \/ Retry \/ Edit \/ Recover \/ UNCHANGED vars
 NoResurrection == /\ (del = "removed" => server = "absent") /\ (later => pending \/ copy)
 KeepDeleteIntent == /\ (del \in {"cancelled","removed"} /\ ~foreign => server = "absent")

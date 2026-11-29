@@ -44,6 +44,34 @@ for (const laterEdit of [false, true]) {
   });
 }
 
+test('a newer checkpoint before delete dispatch keeps both retirement and later text', async ({ page, context, request }) => {
+  await page.goto('/'); await expect(page.getByRole('button', {name:'Synced', exact:true})).toBeVisible();
+  let arrived!: () => void, release!: () => void;
+  const sent = new Promise<void>(r => {arrived = r;}), resume = new Promise<void>(r => {release = r;});
+  await page.route('**/api/notes/*', async route => {arrived(); await resume; await route.continue();}, {times:1});
+  await page.getByRole('button', {name:'New note'}).click(); await page.getByRole('textbox', {name:'Title'}).fill('First');
+  await page.getByRole('button', {name:'Close note', exact:true}).click(); await sent;
+  const b = await context.newPage(), c = await context.newPage();
+  const original = await page.locator('[data-note-id]').getAttribute('data-note-id');
+  try {
+    for (const p of [b,c]) {
+      await p.route('**/api/notes/*', r => r.abort()); await p.goto('/');
+      await expect(p.getByRole('button', {name:'Open note: First'})).toBeVisible();
+    }
+    await c.getByRole('button', {name:'Open note: First'}).click();
+    await b.getByRole('button', {name:'Open note: First'}).click({button:'right'}); await b.getByRole('menuitem', {name:'Delete',exact:true}).click();
+    const blocked = b.waitForEvent('requestfailed', r => r.method() === 'DELETE');
+    await b.getByRole('button', {name:'Delete note',exact:true}).click(); await blocked; await b.close();
+    await c.getByRole('textbox', {name:'Title'}).fill('Later'); await c.getByRole('button', {name:'Close note',exact:true}).click();
+    await expect(c.getByRole('button', {name:'Open note: Later'})).toBeVisible(); await c.close();
+    expect(await readNotes(request)).toEqual([]);
+  } finally {release();}
+  await page.getByTestId('sync-overview').click(); await page.getByRole('button', {name:'Sync now'}).click();
+  await expect(page.getByRole('button', {name:'Synced',exact:true})).toBeVisible();
+  const notes = await readNotes(request); expect(notes.map(n => n.title)).toEqual(['Later (conflict copy)']);
+  expect(notes[0].id).not.toBe(original);
+});
+
 for (const delivery of ['own create', 'remote edit before delete', 'remote edit before retry'] as const) {
   test(`cross-tab delete while first create reply is held: ${delivery}`, async ({ page, context, request }) => {
     await page.goto('/'); await expect(page.getByRole('button', { name: 'Synced', exact: true })).toBeVisible();
