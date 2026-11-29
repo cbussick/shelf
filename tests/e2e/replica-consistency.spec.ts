@@ -96,6 +96,42 @@ test('a content acknowledgement preserves a move made during upload', async ({ p
   await synced(page); expect((await readNotes(request)).map(n => n.title)).toEqual(['B', 'Edited A']);
 });
 
+test('overlapping uploads from two tabs finish with the later board intent', async ({ page, context, request }) => {
+  for (const title of ['C', 'B', 'A']) {await write(request, title);}
+  const b = await context.newPage(); await open(page); await open(b);
+  const wait = barrier();
+  await page.route('**/api/notes/order', async route => {await wait.hold(); await route.continue();}, { times: 1 });
+  try {
+    await card(page, 'A').press('ArrowDown'); await wait.arrived; // BAC, request not delivered yet.
+    const bFinished = b.waitForResponse(r => r.url().endsWith('/api/notes') && r.request().method() === 'GET');
+    await card(b, 'B').press('ArrowDown'); await bFinished; // ACB, B completed its upload opportunity.
+    await expect(b.locator('[data-note-id]').nth(1)).toHaveAccessibleName('Open note: C');
+  } finally { wait.release(); }
+  await pull(page); await synced(page);
+  expect((await readNotes(request)).map(n => n.title)).toEqual(['A', 'C', 'B']);
+});
+
+for (const mutation of ['create', 'delete'] as const) {
+  test(`a delayed list cannot undo an acknowledged ${mutation}`, async ({ page, context, request }) => {
+    if (mutation === 'delete') {await write(request, 'Survivor?');}
+    const b = await context.newPage(); await open(page); await open(b);
+    const wait = barrier();
+    await page.route('**/api/notes', async route => {const response = await route.fetch(); await wait.hold(); await route.fulfill({ response });}, { times: 1 });
+    try {
+      await pull(page); await wait.arrived;
+      if (mutation === 'create') {await b.getByRole('button', { name: 'New note' }).click(); await change(b, 'Survivor?');}
+      else {
+        await card(b, 'Survivor?').click({ button: 'right' }); await b.getByRole('menuitem', { name: 'Delete', exact: true }).click();
+        await b.getByRole('button', { name: 'Delete note', exact: true }).click();
+      }
+      await synced(b); await b.close();
+    } finally {wait.release();}
+    await synced(page);
+    await expect(card(page, 'Survivor?')).toHaveCount(mutation === 'create' ? 1 : 0);
+    expect((await readReplica(page)).notes.map(n => n.title)).toEqual((await readNotes(request)).map(n => n.title));
+  });
+}
+
 test('a checkpointed note cleared before first upload syncs as an empty note', async ({ page, context, request }) => {
   await open(page); await context.setOffline(true);
   await page.getByRole('button', { name: 'New note' }).click(); await change(page, 'Before clearing');
