@@ -1,7 +1,7 @@
 import { openDB } from 'idb';
 import type { DBSchema, IDBPDatabase, IDBPObjectStore } from 'idb';
 import { z } from 'zod';
-import { audioSchema, errorResponseSchema, imageSchema, MAX_RECORDING_SECONDS, noteSchema } from '../shared/contracts';
+import { audioSchema, errorResponseSchema, imageSchema, MAX_RECORDING_SECONDS, noteSchema, orderStampSchema } from '../shared/contracts';
 import type { ImageRotation, Note, NoteAudio, NoteColor, NoteImage } from '../shared/contracts';
 import { api, ApiError, syncErrorDetails } from './api';
 import { audioMimeType, recordingDuration, validateAudioFile } from './audio';
@@ -19,7 +19,7 @@ const parseOperation = (value: unknown) => outboxSchema.parse(value);
 const parseOptionalNote = (value: unknown) => value === undefined ? undefined : parseNote(value);
 const parseOptionalOperation = (value: unknown) => value === undefined ? undefined : parseOperation(value);
 const parseBlob = (value: unknown) => z.instanceof(Blob).parse(value);
-const pendingOrderSchema = z.object({ token: z.string() }).optional();
+const pendingOrderSchema = z.object({ token: z.string(), stamp: orderStampSchema.optional() }).optional();
 
 const visualMetadata = new WeakMap<File, ReturnType<typeof visualDimensions>>();
 async function prepareVisual(file: File) {
@@ -308,7 +308,11 @@ export async function reorderLocalNotes(ids: Array<string>): Promise<void> {
     if (!note) { throw new Error('Invalid note order.'); }
     await transaction.objectStore('notes').put({ ...note, position });
   }
-  await transaction.objectStore('meta').put({ token: crypto.randomUUID() }, 'pendingOrder');
+  const meta = transaction.objectStore('meta');
+  const previous = orderStampSchema.optional().parse(await meta.get('orderClock'));
+  const stamp = { device: previous?.device ?? crypto.randomUUID(), revision: (previous?.revision ?? 0) + 1 };
+  await meta.put(stamp, 'orderClock');
+  await meta.put({ token: crypto.randomUUID(), stamp }, 'pendingOrder');
   await transaction.done;
 }
 
@@ -503,11 +507,14 @@ export async function syncNotes(onProgress?: () => Promise<void>, onUploadChange
     }
   }
 
-  const order = pendingOrderSchema.parse(await database.get('meta', 'pendingOrder'));
+  const orderSnapshot = database.transaction(['meta', 'notes']);
+  const order = pendingOrderSchema.parse(await orderSnapshot.objectStore('meta').get('pendingOrder'));
+  const ordered = order ? z.array(localNoteSchema).parse(await orderSnapshot.objectStore('notes').getAll()).sort((a,b) => a.position - b.position) : [];
+  await orderSnapshot.done;
   if (order && connection !== 'unauthorized') {
     try {
       // Include newly created notes, but leave notes added on another device for the server to append.
-      await api.reorderNotes((await localNotes()).map(note => note.id));
+      await api.reorderNotes({ ids: ordered.map(note => note.id), stamp: order.stamp });
       database = await getDatabase();
       const tx = database.transaction('meta', 'readwrite');
       const latest = pendingOrderSchema.parse(await tx.store.get('pendingOrder'));

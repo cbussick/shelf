@@ -97,14 +97,25 @@ export function createApp(database: AppDatabase, environment: Environment, log: 
   app.use('/api', requireAuthentication(database));
   app.get('/api/notes', (_request, response) => response.json({ notes: readNotes(database) }));
   app.put('/api/notes/order', (request, response) => {
-    const { ids } = reorderNotesSchema.parse(request.body);
-    const existing = database.prepare<Array<unknown>, { id: string }>('SELECT id FROM notes ORDER BY position ASC, updated_at DESC, id ASC').all();
-    const known = new Set(existing.map(note => note.id));
-    if (ids.some(id => !known.has(id))) {return response.status(409).json({ error: 'The notes changed. Try reordering again.' });}
-    const requested = new Set(ids);
-    const ordered = [...ids, ...existing.filter(note => !requested.has(note.id)).map(note => note.id)];
-    const update = database.prepare('UPDATE notes SET position = ? WHERE id = ?');
-    database.transaction(() => ordered.forEach((id, index) => update.run(index, id)))();
+    const { ids, stamp } = reorderNotesSchema.parse(request.body);
+    const accepted = database.transaction(() => {
+      // Order revisions belong to one local replica, not a global device clock.
+      // A delayed upload from that replica cannot undo one already accepted.
+      if (stamp) {
+        const latest = database.prepare<[string], { revision: number }>('SELECT revision FROM order_clocks WHERE device = ?').get(stamp.device);
+        if (latest && latest.revision >= stamp.revision) {return true;}
+      }
+      const existing = database.prepare<Array<unknown>, { id: string }>('SELECT id FROM notes ORDER BY position ASC, updated_at DESC, id ASC').all();
+      const known = new Set(existing.map(note => note.id));
+      if (ids.some(id => !known.has(id))) {return false;}
+      const requested = new Set(ids);
+      const ordered = [...ids, ...existing.filter(note => !requested.has(note.id)).map(note => note.id)];
+      const update = database.prepare('UPDATE notes SET position = ? WHERE id = ?');
+      ordered.forEach((id, index) => update.run(index, id));
+      if (stamp) {database.prepare('INSERT OR REPLACE INTO order_clocks(device,revision) VALUES (?,?)').run(stamp.device, stamp.revision);}
+      return true;
+    })();
+    if (!accepted) {return response.status(409).json({ error: 'The notes changed. Try reordering again.' });}
     response.json({ ok: true });
   });
   app.get('/api/images/:id', (request, response) => {

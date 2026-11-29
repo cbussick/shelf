@@ -38,6 +38,7 @@ export function openDatabase(environment: Environment): AppDatabase {
     );
     CREATE INDEX IF NOT EXISTS sessions_expiry ON sessions(expires_at);
     CREATE TABLE IF NOT EXISTS notes (${notesColumns});
+    CREATE TABLE IF NOT EXISTS order_clocks (device TEXT PRIMARY KEY, revision INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS images (
       id TEXT PRIMARY KEY,
       note_id TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
