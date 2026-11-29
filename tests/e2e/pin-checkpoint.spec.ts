@@ -16,6 +16,9 @@ for (const action of ['edit', 'delete'] as const) {
     const card = page.getByRole('button', { name: 'Open note: Witness', exact: true });
     await card.click({ button: 'right' });
     await other.getByRole('button', { name: 'Open note: Witness', exact: true }).click();
+    // Closing the editor acknowledges IDB, not the transport. Keep the tab
+    // alive until its offline upload has actually failed before closing it.
+    const offlineUpload = other.waitForEvent('requestfailed', r => r.url().endsWith(`/api/notes/${id}`) && r.method() === (action === 'edit' ? 'PUT' : 'DELETE'));
     if (action === 'edit') {
       await other.getByRole('textbox', { name: 'Note', exact: true }).fill('Keep my edit');
       await other.getByRole('button', { name: 'Close note', exact: true }).click();
@@ -24,7 +27,8 @@ for (const action of ['edit', 'delete'] as const) {
       await other.getByRole('dialog', { name: 'Delete this note?' }).getByRole('button', { name: 'Delete note' }).click();
     }
     await expect(other.getByRole('dialog', { name: 'Edit note', exact: true })).not.toBeVisible();
-    await other.close();
+    await offlineUpload; await other.close();
+    expect((await readNotes(request)).map(note => [note.id, note.version, note.body])).toEqual([[id, 1, 'old']]);
     await page.getByRole('menuitem', { name: 'Pin', exact: true }).click();
     if (action === 'edit') {
       await expect(page.getByRole('heading', { name: 'Pinned', exact: true })).toBeVisible();
