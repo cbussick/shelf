@@ -24,18 +24,32 @@ check() {
 check PinVsEdit pin 0 Preserve
 check PinVsEdit snapshot-pin 12 Preserve 'SnapshotPin = TRUE'
 check Acknowledge save-ack 0 KeepNewWork 'Protocol = "atomic"'
-check Acknowledge delete-409 12 KeepNewWork 'Protocol = "blind"'
-check Acknowledge delete-or-order-ack 12 KeepNewWork 'Protocol = "split"'
-check ClearDevice signout 12 NoUnsyncedLoss
-check Pull stale-list 12 NoRollback
-check OrderVsSave stale-position 12 SendDisplayedMove
+check Acknowledge delete-204 0 KeepNewWork 'Protocol = "atomic"'
+check Acknowledge delete-409 0 KeepNewWork 'Protocol = "atomic"'
+check Acknowledge order-ack 0 KeepNewWork 'Protocol = "atomic"'
+check Acknowledge legacy-delete-409 12 KeepNewWork 'Protocol = "blind"'
+check Acknowledge legacy-split-ack 12 KeepNewWork 'Protocol = "split"'
+check ClearDevice signout 0 NoUnsyncedLoss 'RecheckDebt = TRUE'
+check ClearDevice legacy-signout 12 NoUnsyncedLoss 'RecheckDebt = FALSE'
+check Pull list 0 NoRollback 'UseFence = TRUE'
+check Pull legacy-list 12 NoRollback 'UseFence = FALSE'
+check OrderVsSave position 0 SendDisplayedMove 'KeepPosition = TRUE'
+check OrderVsSave legacy-position 12 SendDisplayedMove 'KeepPosition = FALSE'
+# Pin's Boolean abstracts one field changing from its prior to its intended value.
+check PinVsEdit color 0 Preserve 'SnapshotPin = FALSE'
+check PinVsEdit legacy-color 12 Preserve 'SnapshotPin = TRUE'
 check ConflictCopy conflict-copy 0 KeepLatest 'BlindCommit = FALSE'
 check ConflictCopy blind-copy 12 KeepLatest 'BlindCommit = TRUE'
 check Checkpoint checkpoint 0 HonestCheckpoint 'AcknowledgeLiveInput = FALSE'
 check Checkpoint live-ack 12 HonestCheckpoint 'AcknowledgeLiveInput = TRUE'
 check EditorOwner owner-close 0 KeepB 'CheckOwner = TRUE'
-check EditorOwner late-delete 12 KeepB 'CheckOwner = FALSE'
+check EditorOwner owner-delete 0 KeepB 'CheckOwner = TRUE'
+check EditorOwner legacy-delete-close 12 KeepB 'CheckOwner = FALSE'
 check Lock lock 0 PreserveLock 'CachedUnlock = FALSE'
 check Lock cached-unlock 12 PreserveLock 'CachedUnlock = TRUE'
-check ShareReload replay 12 OneShareOneNote
-check UpdateFallback update-fallback 12 CanRecover
+check ShareReload replay 0 OneShareOneNote 'UseReceipt = TRUE'
+check ShareReload legacy-replay 12 OneShareOneNote 'UseReceipt = FALSE'
+check UpdateFallback update 0 CanRecover 'ReleaseOnOffline = TRUE'
+check UpdateFallback legacy-update 12 CanRecover 'ReleaseOnOffline = FALSE'
+check EmptyUpload empty-put 0 Stored 'AcceptCheckpoint = TRUE'
+check EmptyUpload legacy-empty-put 12 Stored 'AcceptCheckpoint = FALSE'
