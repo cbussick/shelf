@@ -211,7 +211,7 @@ function NotesApp({ offlineEntry, locked, onSessionExpired, onLogout }: { offlin
             setSyncError(result.connection === 'offline' ? 'The server is unreachable.' : undefined);
             setSyncState(result.connection === 'offline' || !navigator.onLine ? 'offline' : result.pending ? 'local' : 'synced');
           }
-          if (result.missingAttachments.length) {notify(`Both versions were kept, but ${result.missingAttachments.length} attachment(s) had already been removed from the server and could not be copied.`);}
+          if (result.missingAttachments.length) {notify(`Your text was kept in a conflict copy. ${result.missingAttachments.length} attachment(s) had already been removed and could not be copied.`);}
           else if (result.conflict) {notify('Both versions were kept after a conflicting edit.');}
           if (result.conflict && result.pending) {syncRequested.current = true;}
         } catch (error) {

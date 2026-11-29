@@ -376,6 +376,20 @@ async function reportSyncFailure(entry: z.infer<typeof outboxSchema>, error: unk
   catch { /* Keep the original failure if the local database also failed. */ }
 }
 
+// If another tab has reclaimed a pending blob, ask the server to retain the
+// stable ID instead. It must either own that attachment, reject the write, or
+// report a version/retirement conflict. Never silently upload a truncated note.
+async function uploadMedia<T extends { id: string; blobId?: string }>(database: IDBPDatabase<LocalDatabase>, attachments: Array<T>) {
+  const parts = await Promise.all(attachments.map(async attachment => {
+    const value = attachment.blobId ? await database.get('blobs', attachment.blobId) : undefined;
+    return { attachment, blob: value === undefined ? undefined : parseBlob(value) };
+  }));
+  return {
+    retained: parts.filter(part => !part.blob).map(part => part.attachment.id),
+    uploads: parts.flatMap(({ attachment, blob }) => blob ? [{ attachment, blob }] : []),
+  };
+}
+
 export async function syncNotes(onProgress?: () => Promise<void>, onUploadChange?: (mutationId: string | undefined) => void): Promise<{ notes: Array<LocalNote>; pending: number; conflict: boolean; missingAttachments: Array<string>; conflictCopies: Record<string, string>; connection: 'connected' | 'offline' | 'unauthorized' }> {
   let database = await getDatabase();
   const queuedIds = await database.getAllKeys('outbox');
@@ -397,27 +411,19 @@ export async function syncNotes(onProgress?: () => Promise<void>, onUploadChange
       if (entry.type === 'delete') {
         await api.deleteNote(entry.noteId, entry.expectedVersion);
       } else if (note) {
-        const localImages = note.images.filter((image): image is LocalImage & { blobId: string } => Boolean(image.blobId));
-        const localAudio = note.audio.filter((audio): audio is LocalAudio & { blobId: string } => Boolean(audio.blobId));
-        const files = await Promise.all(localImages.map(async image => {
-          const blob = parseBlob(await database.get('blobs', image.blobId));
-          return new File([blob], image.alt || 'image', { type: image.mimeType });
-        }));
-        const retainedImageIds = note.images.filter(image => !image.blobId).map(image => image.id);
-        const audioFiles = await Promise.all(localAudio.map(async audio => {
-          const blob = parseBlob(await database.get('blobs', audio.blobId));
-          return new File([blob], audio.name || 'recording', { type: audio.mimeType });
-        }));
+        const images = await uploadMedia(database, note.images), audio = await uploadMedia(database, note.audio);
+        const files = images.uploads.map(({attachment, blob}) => new File([blob], attachment.alt || 'image', {type: attachment.mimeType}));
+        const audioFiles = audio.uploads.map(({attachment, blob}) => new File([blob], attachment.name || 'recording', {type: attachment.mimeType}));
         onUploadChange?.(entry.mutationId);
         const result = await api.saveNote({
           id: note.id, title: note.title, body: note.body, color: note.color, pinned: note.pinned,
           expectedVersion: entry.expectedVersion, checkpointed: true,
           createId: entry.expectedVersion === 0 ? entry.createId ?? entry.mutationId : undefined,
-          retainedImageIds,
-          newImageIds: localImages.map(image => image.id),
+          retainedImageIds: images.retained,
+          newImageIds: images.uploads.map(({attachment}) => attachment.id),
           imageRotations: note.images.map(image => ({ id: image.id, rotation: image.rotation })),
-          retainedAudioIds: note.audio.filter(audio => !audio.blobId).map(audio => audio.id),
-          newAudio: localAudio.map(audio => ({ id: audio.id, duration: audio.duration && audio.duration <= MAX_RECORDING_SECONDS ? audio.duration : null })),
+          retainedAudioIds: audio.retained,
+          newAudio: audio.uploads.map(({attachment: audio}) => ({ id: audio.id, duration: audio.duration && audio.duration <= MAX_RECORDING_SECONDS ? audio.duration : null })),
         }, files, audioFiles).finally(() => onUploadChange?.(undefined));
         database = await getDatabase();
         // Reconcile the server acknowledgement and any newer local edit in one transaction.
@@ -428,12 +434,11 @@ export async function syncNotes(onProgress?: () => Promise<void>, onUploadChange
         const outbox = transaction.objectStore('outbox');
         const latestOperation = parseOptionalOperation(await outbox.get(entry.noteId));
         const latestNote = parseOptionalNote(await notes.get(entry.noteId));
-        for (const audio of localAudio) {
+        for (const { attachment, blob } of audio.uploads) {
           // Keep audio added on this device available offline, but never download
           // every other device's recordings merely to show a note card.
-          if (latestNote?.audio.some(attachment => attachment.id === audio.id)) {
-            const blob = parseBlob(await transaction.objectStore('blobs').get(audio.blobId));
-            await transaction.objectStore('blobs').put(blob, `audio:${audio.id}`);
+          if (latestNote?.audio.some(item => item.id === attachment.id)) {
+            await transaction.objectStore('blobs').put(blob, `audio:${attachment.id}`);
           }
         }
         if (latestOperation?.mutationId === entry.mutationId) {
@@ -645,6 +650,19 @@ export async function imageSource(image: LocalImage): Promise<string> {
   return URL.createObjectURL(parseBlob(blob));
 }
 
+async function conflictBytes(database: IDBPDatabase<LocalDatabase>, keys: Array<string>, url: string) {
+  for (const key of keys) {
+    const value = await database.get('blobs', key);
+    if (value !== undefined) {return parseBlob(value);}
+  }
+  // Only a successful local miss AND confirmed remote absence authorize
+  // omission. IDB errors, bad bytes, 401s, 5xx and disconnects remain retryable.
+  try {return await attachmentBlob(url);} catch (error) {
+    if (error instanceof ApiError && [404, 410].includes(error.status)) {return undefined;}
+    throw error;
+  }
+}
+
 async function cloneAsConflict(note: LocalNote) {
   const database = await getDatabase();
   const id = crypto.randomUUID();
@@ -653,15 +671,8 @@ async function cloneAsConflict(note: LocalNote) {
   const missingAttachments: Array<string> = [];
   const attachmentIds: Record<string, string | null> = {};
   for (const image of note.images) {
-    let blob: Blob;
-    if (image.blobId) {blob = parseBlob(await database.get('blobs', image.blobId));}
-    else {
-      try { blob = await attachmentBlob(image.url); }
-      catch (error) {
-        if (error instanceof ApiError && [404, 410].includes(error.status)) { missingAttachments.push(image.alt || 'Image'); attachmentIds[image.id] = null; continue; }
-        throw error;
-      }
-    }
+    const blob = await conflictBytes(database, image.blobId ? [image.blobId] : [], image.url || `/api/images/${image.id}`);
+    if (!blob) {missingAttachments.push(image.alt || 'Image'); attachmentIds[image.id] = null; continue;}
     const imageId = crypto.randomUUID();
     attachmentIds[image.id] = imageId;
     const blobId = `blob:${imageId}`;
@@ -670,17 +681,8 @@ async function cloneAsConflict(note: LocalNote) {
   }
   const audio: Array<LocalAudio> = [];
   for (const attachment of note.audio) {
-    const cached = await database.get('blobs', attachment.blobId ?? `audio:${attachment.id}`);
-    let blob: Blob;
-    if (cached !== undefined) {blob = parseBlob(cached);}
-    else {
-      if (attachment.blobId) {throw new Error('A pending recording is missing from this device.');}
-      try { blob = await attachmentBlob(attachment.url); }
-      catch (error) {
-        if (error instanceof ApiError && [404, 410].includes(error.status)) { missingAttachments.push(attachment.name || 'Audio'); attachmentIds[attachment.id] = null; continue; }
-        throw error;
-      }
-    }
+    const blob = await conflictBytes(database, audioBlobKeys(attachment), attachment.url || `/api/audio/${attachment.id}`);
+    if (!blob) {missingAttachments.push(attachment.name || 'Audio'); attachmentIds[attachment.id] = null; continue;}
     const audioId = crypto.randomUUID();
     attachmentIds[attachment.id] = audioId;
     const blobId = `blob:${audioId}`;
@@ -688,7 +690,7 @@ async function cloneAsConflict(note: LocalNote) {
     audio.push({ ...attachment, id: audioId, url: '', blobId });
   }
   const now = new Date().toISOString();
-  const warning = missingAttachments.length ? `\n\nAttachments already removed from the server could not be copied: ${missingAttachments.join(', ')}.` : '';
+  const warning = missingAttachments.length ? `\n\nAttachments no longer available to copy: ${missingAttachments.join(', ')}.` : '';
   const copy: LocalNote = { ...note, id, title: conflictTitle(note.title), body: note.body.length + warning.length <= 20_000 ? note.body + warning : note.body, images, audio, version: 0, createdAt: now, updatedAt: now };
   return { note: copy, blobs, missingAttachments, attachmentIds, operation: { noteId: id, type: 'save' as const, expectedVersion: 0, mutationId: crypto.randomUUID() } };
 }
