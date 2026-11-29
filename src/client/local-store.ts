@@ -528,21 +528,11 @@ export async function syncNotes(onProgress?: () => Promise<void>, onUploadChange
     }
   }
 
-  const orderSnapshot = database.transaction(['meta', 'notes'], 'readwrite');
-  const meta = orderSnapshot.objectStore('meta');
-  const order = pendingOrderSchema.parse(await meta.get('pendingOrder'));
-  const ordered = order ? z.array(localNoteSchema).parse(await orderSnapshot.objectStore('notes').getAll()).sort(boardOrder) : [];
-  if (order && !order.stamp) {
-    // Old builds persisted only {token}. Assign its place in the same clock
-    // as future moves *before* exposing the request to the network.
-    order.stamp = await advanceOrderClock(meta);
-    await meta.put(order, 'pendingOrder');
-  }
-  await orderSnapshot.done;
-  if (order && connection !== 'unauthorized') {
+  const order = connection !== 'unauthorized' ? await orderForUpload(database) : undefined;
+  if (order) {
     try {
       // Include newly created notes, but leave notes added on another device for the server to append.
-      await api.reorderNotes({ ids: ordered.map(note => note.id), stamp: order.stamp });
+      await api.reorderNotes({ ids: order.ids, stamp: order.stamp });
       database = await getDatabase();
       const tx = database.transaction('meta', 'readwrite');
       const latest = pendingOrderSchema.parse(await tx.store.get('pendingOrder'));
@@ -564,6 +554,35 @@ export async function syncNotes(onProgress?: () => Promise<void>, onUploadChange
     connection = error.status === 0 ? 'offline' : 'unauthorized';
   }}
   return { notes: await localNotes(), pending: await pendingLocalChanges(), conflict, conflictCopies, missingAttachments, connection };
+}
+
+async function orderForUpload(database: IDBPDatabase<LocalDatabase>) {
+  // Do not require writable notes storage to discover that there's no order
+  // to upload. In particular, the subsequent GET must still observe a 401.
+  const snapshot = database.transaction(['meta', 'notes']);
+  const order = pendingOrderSchema.parse(await snapshot.objectStore('meta').get('pendingOrder'));
+  if (!order || order.stamp) {
+    const ids = order ? orderedIds(await snapshot.objectStore('notes').getAll()) : [];
+    await snapshot.done;
+    return order && { ...order, ids };
+  }
+  await snapshot.done;
+  // Only an old {token} needs migration. It may have been replaced since the
+  // readonly check, so re-read the slot AND its positions under the write lock.
+  const migrate = database.transaction(['meta', 'notes'], 'readwrite');
+  const meta = migrate.objectStore('meta');
+  const current = pendingOrderSchema.parse(await meta.get('pendingOrder'));
+  const ids = current ? orderedIds(await migrate.objectStore('notes').getAll()) : [];
+  if (current && !current.stamp) {
+    current.stamp = await advanceOrderClock(meta);
+    await meta.put(current, 'pendingOrder');
+  }
+  await migrate.done;
+  return current && { ...current, ids };
+}
+
+function orderedIds(rows: Array<unknown>) {
+  return z.array(localNoteSchema).parse(rows).sort(boardOrder).map(note => note.id);
 }
 
 async function pullAndMerge(): Promise<boolean> {
