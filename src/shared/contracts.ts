@@ -63,7 +63,9 @@ export const noteWriteSchema = z.object({
   body: z.string().max(20_000),
   color: noteColorSchema,
   pinned: z.boolean(),
-  expectedVersion: z.number().int().nonnegative(),
+  // A diverged checkpoint requests a conflict response even if the target is
+  // absent. Unlike a v0 PUT, it must never create or update this UUID.
+  expectedVersion: z.union([z.number().int().nonnegative(), z.literal('conflict-only')]),
   // Stable across revisions of a not-yet-acknowledged first create.
   createId: z.uuid().optional(),
   // A durable local note may be cleared before it ever reaches the server.

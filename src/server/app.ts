@@ -153,6 +153,7 @@ export function createApp(database: AppDatabase, environment: Environment, log: 
 
     const retired = database.prepare('SELECT 1 FROM retired_note_ids WHERE id=?');
     const current = readNote(database, id);
+    if (input.expectedVersion === 'conflict-only') {throw new NoteConflictError(current);}
     if (!current && retired.get(id)) {throw new NoteConflictError(undefined);}
     const retainedAudioIds = input.retainedAudioIds ?? current?.audio.map(audio => audio.id) ?? [];
     if (!current && !input.checkpointed && !input.title && !input.body && input.retainedImageIds.length + files.length + retainedAudioIds.length + audioFiles.length === 0) {

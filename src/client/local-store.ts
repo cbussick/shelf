@@ -13,7 +13,11 @@ export type LocalNote = Omit<Note, 'images' | 'audio' | 'version'> & { images: A
 const localImageSchema = imageSchema.extend({ url: z.string(), blobId: z.string().optional() });
 const localAudioSchema = audioSchema.extend({ url: z.string(), blobId: z.string().optional() });
 const localNoteSchema = noteSchema.omit({ images: true, audio: true, version: true, position: true }).extend({ images: z.array(localImageSchema).max(6), audio: z.array(localAudioSchema).default([]), version: z.number().int().nonnegative(), position: z.number().int().default(0) });
-const outboxSchema = z.object({ noteId: z.uuid(), type: z.enum(['save', 'delete']), expectedVersion: z.number().int().nonnegative(), mutationId: z.uuid(), createId: z.uuid().optional(), retirementVersion: z.number().int().nonnegative().optional(), editorSession: z.string().optional(), error: z.string().max(4000).optional() });
+// Only a guarded first-create retirement needs a handoff to a still-open v0
+// editor. Keep it on the owning outbox entry (not an unbounded media cache).
+const recoveryMediaSchema = z.array(z.object({ kind: z.enum(['images','audio']), id: z.uuid(), bytes: z.instanceof(Blob).nullable().optional() }));
+type RecoveryMedia = z.infer<typeof recoveryMediaSchema>;
+const outboxSchema = z.object({ noteId: z.uuid(), type: z.enum(['save', 'delete']), expectedVersion: z.number().int().nonnegative(), mutationId: z.uuid(), createId: z.uuid().optional(), retirementVersion: z.number().int().nonnegative().optional(), recoveryMedia: recoveryMediaSchema.optional(), conflictOnly: z.literal(true).optional(), editorSession: z.string().optional(), error: z.string().max(4000).optional() });
 const parseNote = (value: unknown) => localNoteSchema.parse(value);
 const parseOperation = (value: unknown) => outboxSchema.parse(value);
 const parseOptionalNote = (value: unknown) => value === undefined ? undefined : parseNote(value);
@@ -197,7 +201,9 @@ export async function saveLocalNote(value: {
   if (redirect.deleted) {throw new Error('This editor’s note has been deleted.');}
   let retainedAudio = value.retainedAudio;
   let newAudioIds = value.newAudioIds;
-  for (const { key, value: target } of redirect.path) {
+  let body = value.body;
+  for (const { value: target } of redirect.path) {
+    body = projectBody(body, target.bodySuffix);
     const remap = (attachmentId: string) => {
       if (Object.values(target.attachments).includes(attachmentId)) {return attachmentId;}
       if (!(attachmentId in target.attachments)) {target.attachments[attachmentId] = crypto.randomUUID();}
@@ -227,7 +233,6 @@ export async function saveLocalNote(value: {
       const mapped = remap(blob.id.slice('blob:'.length));
       blob.id = mapped === null ? '' : `blob:${mapped}`;
     }
-    await transaction.objectStore('meta').put(target, key);
   }
   if (value.shareId && !value.baseNote && await transaction.objectStore('meta').get(`share:${value.shareId}`)) {
     throw new Error('This share was already opened. Reload to open the saved note.');
@@ -246,7 +251,8 @@ export async function saveLocalNote(value: {
   }
   // A remote refresh must not silently advance an open editor's write version.
   // Acknowledgements with unchanged content can safely advance it, however.
-  const expectedVersion = existingOperation?.expectedVersion ?? (changedElsewhere && baseline ? baseline.version : current?.version ?? value.version ?? 0);
+  const conflictOnly = existingOperation?.conflictOnly || (changedElsewhere ? true : undefined);
+  const expectedVersion = existingOperation?.expectedVersion ?? current?.version ?? value.version ?? 0;
   const currentImages = new Map(current?.images.map(image => [image.id, image]));
   // Reconcile upload metadata without discarding the editor's orientation.
   const reconciledImages = [...new Map(images.map(image => [image.id, {
@@ -274,7 +280,7 @@ export async function saveLocalNote(value: {
   for (const blob of blobs) {if (neededBlobIds.has(blob.id) && !existingBlobIds.has(blob.id)) {await transaction.objectStore('blobs').put(blob.file, blob.id);}}
   const position = current?.position ?? Math.min(0, ...((await notes.getAll()).map(item => parseNote(item).position))) - 1;
   const note: LocalNote = {
-    id, title: redirect.path.length ? conflictTitle(value.title) : value.title, body: value.body, color: value.color, pinned: value.pinned,
+    id, title: redirect.path.length ? conflictTitle(value.title) : value.title, body, color: value.color, pinned: value.pinned,
     createdAt: redirect.path.length ? current?.createdAt ?? now : value.createdAt ?? current?.createdAt ?? now,
     updatedAt: now,
     position,
@@ -285,13 +291,14 @@ export async function saveLocalNote(value: {
     for (const key of audioBlobKeys(attachment)) {await transaction.objectStore('blobs').delete(key);}
   }}
   for (const image of current?.images ?? []) {if (image.blobId && !reconciledImages.some(item => item.id === image.id)) {await transaction.objectStore('blobs').delete(image.blobId);}}
+  for (const { key, value: target } of redirect.path) {await transaction.objectStore('meta').put(target, key);}
   await notes.put(note);
   if (value.shareId) {await transaction.objectStore('meta').put(id, `share:${value.shareId}`);}
   // A stale v0 editor may checkpoint after another tab queued (but hasn't
   // dispatched) retirement. Its text is owed a fork, not the original UUID.
   const retirementVersion = existingOperation?.type === 'delete' && value.version === 0
     ? existingOperation.expectedVersion : existingOperation?.retirementVersion;
-  await outbox.put({ noteId: id, type: 'save', expectedVersion, retirementVersion, createId: creationLineage(existingOperation), mutationId: crypto.randomUUID(), editorSession: value.editorSession });
+  await outbox.put({ noteId: id, type: 'save', expectedVersion, conflictOnly, retirementVersion, recoveryMedia: retirementVersion !== undefined ? existingOperation?.recoveryMedia : undefined, createId: creationLineage(existingOperation), mutationId: crypto.randomUUID(), editorSession: value.editorSession });
   await transaction.objectStore('meta').put(true, 'initialized');
   await transaction.done;
   return note;
@@ -307,7 +314,7 @@ export async function updateBoardField(id: string, field: { pinned: boolean } | 
   const current = parseOptionalNote(await notes.get(id));
   if (current && ('pinned' in field ? current.pinned !== field.pinned : current.color !== field.color)) {
     const pending = parseOptionalOperation(await outbox.get(id));
-    const operation = { noteId: id, type: 'save', expectedVersion: pending?.expectedVersion ?? current.version, createId: creationLineage(pending), retirementVersion: pending?.retirementVersion, mutationId: crypto.randomUUID() };
+    const operation = { noteId: id, type: 'save', expectedVersion: pending?.expectedVersion ?? current.version, createId: creationLineage(pending), conflictOnly: pending?.conflictOnly, recoveryMedia: pending?.recoveryMedia, retirementVersion: pending?.retirementVersion, mutationId: crypto.randomUUID() };
     await notes.put({ ...current, ...field, updatedAt: new Date().toISOString() });
     await outbox.put(operation);
   }
@@ -356,21 +363,21 @@ export async function deleteLocalNote(note: LocalNote, editorSession?: string, s
   // A version-zero save may already be in flight. Keep its deletion queued so
   // the server acknowledgement can advance the expected version before deleting.
   if (!current?.version && !operation) {await outbox.delete(note.id);}
-  else {await outbox.put({ noteId: note.id, type: 'delete', expectedVersion: operation?.retirementVersion ?? operation?.expectedVersion ?? current?.version ?? note.version, createId: creationLineage(operation), mutationId: crypto.randomUUID() });}
+  else {await outbox.put({ noteId: note.id, type: 'delete', expectedVersion: operation?.retirementVersion ?? operation?.expectedVersion ?? current?.version ?? note.version, createId: creationLineage(operation), recoveryMedia: operation?.recoveryMedia, mutationId: crypto.randomUUID() });}
   const attachments = current ?? (redirect.path.length ? { images: [], audio: [] } : note);
   for (const image of attachments.images) {if (image.blobId) {await transaction.objectStore('blobs').delete(image.blobId);}}
   for (const audio of attachments.audio) {for (const key of audioBlobKeys(audio)) {await transaction.objectStore('blobs').delete(key);}}
   await transaction.done;
 }
 
-async function acknowledgeDelete(database: IDBPDatabase<LocalDatabase>, id: string, mutationId: string, matchedCreate = false) {
+async function acknowledgeDelete(database: IDBPDatabase<LocalDatabase>, id: string, mutationId: string, matchedCreate?: Note) {
   const tx = database.transaction(['outbox', 'meta'], 'readwrite');
   const outbox = tx.objectStore('outbox');
   const latest = parseOptionalOperation(await outbox.get(id));
   if (latest?.mutationId === mutationId) {
     if (matchedCreate) {
       const advance = latest.type === 'delete' ? { expectedVersion: 1 } : { retirementVersion: 1 };
-      await outbox.put({ ...latest, ...advance });
+      await outbox.put({ ...latest, ...advance, recoveryMedia: latest.recoveryMedia ?? retirementManifest(matchedCreate) });
     }
     else {await outbox.delete(id);}
   }
@@ -424,25 +431,31 @@ export async function syncNotes(onProgress?: () => Promise<void>, onUploadChange
     if (!entry) {continue;}
     const note = parseOptionalNote(rawNote);
     let serverNote: Note | undefined;
+    let preparingRetirement = false;
     try {
       if (entry.error && (typeof navigator === 'undefined' || navigator.onLine)) { await recordSyncError(entry); await onProgress?.(); }
       if (entry.type === 'delete' || entry.retirementVersion === 0) {
         // DELETE(0) cannot remove a live note. Resolve the absent/create race
         // before deciding whether there is a live source to protect.
         const version = entry.retirementVersion ?? entry.expectedVersion;
+        if (entry.type === 'delete' && version === 1 && entry.createId) {
+          preparingRetirement = true;
+          if (!await protectRetirement(database, entry)) {queuedIds.push(entry.noteId); continue;}
+          preparingRetirement = false;
+        }
         await api.deleteNote(entry.noteId, version, version === 1 ? entry.createId : undefined);
         if (entry.type === 'delete') {
           await acknowledgeDelete(await getDatabase(), entry.noteId, entry.mutationId);
           await onProgress?.(); continue;
         }
       } else if (note && entry.retirementVersion === undefined) {
-        const images = await uploadMedia(database, note.images), audio = await uploadMedia(database, note.audio);
+        const images = await uploadMedia(database, entry.conflictOnly ? [] : note.images), audio = await uploadMedia(database, entry.conflictOnly ? [] : note.audio);
         const files = images.uploads.map(({attachment, blob}) => new File([blob], attachment.alt || 'image', {type: attachment.mimeType}));
         const audioFiles = audio.uploads.map(({attachment, blob}) => new File([blob], attachment.name || 'recording', {type: attachment.mimeType}));
         onUploadChange?.(entry.mutationId);
         const result = await api.saveNote({
           id: note.id, title: note.title, body: note.body, color: note.color, pinned: note.pinned,
-          expectedVersion: entry.expectedVersion, checkpointed: true,
+          expectedVersion: entry.conflictOnly ? 'conflict-only' : entry.expectedVersion, checkpointed: true,
           createId: entry.expectedVersion === 0 ? entry.createId ?? entry.mutationId : undefined,
           retainedImageIds: images.retained,
           newImageIds: images.uploads.map(({attachment}) => attachment.id),
@@ -480,7 +493,7 @@ export async function syncNotes(onProgress?: () => Promise<void>, onUploadChange
           if (latestOperation.type === 'delete' && entry.expectedVersion === 0) {
             // Direct delivery of the 201 is another path to the same retry.
             const created = entry.createId ?? entry.mutationId;
-            if (latestOperation.createId === created) {await outbox.put({ ...latestOperation, expectedVersion: 1 });}
+            if (latestOperation.createId === created) {await outbox.put({ ...latestOperation, expectedVersion: 1, recoveryMedia: latestOperation.recoveryMedia ?? retirementManifest(result.note) });}
           } else {await outbox.put({ ...latestOperation, expectedVersion: result.note.version });}
         }
         await transaction.done;
@@ -492,7 +505,7 @@ export async function syncNotes(onProgress?: () => Promise<void>, onUploadChange
         await onProgress?.(); continue;
       }
     } catch (error) {
-      if (!(error instanceof ApiError && error.status === 409)) {
+      if (preparingRetirement || !(error instanceof ApiError && error.status === 409)) {
         await reportSyncFailure(entry, error, onProgress);
         if (error instanceof ApiError && (error.status === 0 || error.status === 401)) {
           connection = error.status === 0 ? 'offline' : 'unauthorized'; break;
@@ -505,7 +518,7 @@ export async function syncNotes(onProgress?: () => Promise<void>, onUploadChange
         const matched = (entry.retirementVersion ?? entry.expectedVersion) === 0 && entry.createId !== undefined && reply.success &&
           reply.data.createId === entry.createId && serverNote?.id === entry.noteId && serverNote.version === 1;
         if (matched || entry.type === 'delete') {
-          await acknowledgeDelete(await getDatabase(), entry.noteId, entry.mutationId, matched);
+          await acknowledgeDelete(await getDatabase(), entry.noteId, entry.mutationId, matched ? serverNote : undefined);
           if (matched) {queuedIds.push(entry.noteId);} else {conflict = true;}
           continue;
         }
@@ -521,7 +534,7 @@ export async function syncNotes(onProgress?: () => Promise<void>, onUploadChange
       if (operation?.type !== 'save' || !latest) {break;}
       if (operation.retirementVersion !== entry.retirementVersion) {queuedIds.push(entry.noteId); break;}
       let copy: Awaited<ReturnType<typeof cloneAsConflict>>;
-      try { copy = await cloneAsConflict(latest); }
+      try { copy = await cloneAsConflict(latest, operation.recoveryMedia); }
       catch (error) {
         if (error instanceof ApiError && (error.status === 0 || error.status === 401)) {
           await reportSyncFailure(operation, error, onProgress);
@@ -549,7 +562,7 @@ export async function syncNotes(onProgress?: () => Promise<void>, onUploadChange
       const retireLiveSource = operation.retirementVersion !== undefined && operation.retirementVersion > 0;
       if (retireLiveSource) {
         await transaction.objectStore('outbox').put({ noteId: entry.noteId, type: 'delete', expectedVersion: operation.retirementVersion,
-          createId: operation.createId, mutationId: crypto.randomUUID() });
+          createId: operation.createId, recoveryMedia: copy.recoveryMedia, mutationId: crypto.randomUUID() });
       } else {await transaction.objectStore('outbox').delete(entry.noteId);}
       for (const audio of latest.audio) {if (!serverNote?.audio.some(attachment => attachment.id === audio.id)) {
         for (const key of audioBlobKeys(audio)) {await transaction.objectStore('blobs').delete(key);}
@@ -559,12 +572,13 @@ export async function syncNotes(onProgress?: () => Promise<void>, onUploadChange
       await transaction.objectStore('notes').put(copy.note);
       await transaction.objectStore('outbox').put({ ...copy.operation, editorSession: operation.editorSession });
       const meta = transaction.objectStore('meta');
-      if (operation.editorSession) {await meta.put({ id: copy.note.id, attachments: copy.attachmentIds }, redirectKey(operation.editorSession, entry.noteId));}
+      const target = { id: copy.note.id, attachments: copy.attachmentIds, bodySuffix: copy.bodySuffix };
+      if (operation.editorSession) {await meta.put(target, redirectKey(operation.editorSession, entry.noteId));}
       // A share receipt follows the durable local work, not the remote original.
       let receipt = await meta.openCursor(IDBKeyRange.bound('share:', 'share:\uffff'));
       while (receipt) {
         if (receipt.value === entry.noteId && typeof receipt.key === 'string') {
-          await meta.put({ id: copy.note.id, attachments: copy.attachmentIds }, redirectKey(receipt.key, entry.noteId));
+          await meta.put(target, redirectKey(receipt.key, entry.noteId));
           await receipt.update(copy.note.id);
         }
         receipt = await receipt.continue();
@@ -703,15 +717,47 @@ async function conflictBytes(database: IDBPDatabase<LocalDatabase>, keys: Array<
   }
 }
 
-async function cloneAsConflict(note: LocalNote) {
+function retirementManifest(note: Note): RecoveryMedia {
+  return [...note.images.map(i => ({ kind: 'images' as const, id: i.id })), ...note.audio.map(a => ({ kind: 'audio' as const, id: a.id }))];
+}
+
+async function protectRetirement(database: IDBPDatabase<LocalDatabase>, entry: z.infer<typeof outboxSchema>) {
+  // Pre-upgrade retries may lack a manifest. Never infer absence from a failed read.
+  let manifest = entry.recoveryMedia;
+  if (!manifest) {
+    const source = (await api.notes()).notes.find(n => n.id === entry.noteId);
+    manifest = source?.version === 1 ? retirementManifest(source) : [];
+  }
+  if (entry.recoveryMedia && manifest.every(item => item.bytes !== undefined)) {return true;}
+  const staged: RecoveryMedia = [];
+  for (const item of manifest) {
+    const keys = [`blob:${item.id}`, ...(item.kind === 'audio' ? [`audio:${item.id}`] : [])];
+    const bytes = item.bytes !== undefined ? item.bytes : await conflictBytes(database, keys, `/api/${item.kind}/${item.id}`) ?? null;
+    staged.push({ ...item, bytes });
+  }
+  // The server request can outlive this tab and cannot be recalled. A later
+  // checkpoint must inherit these bytes even if DELETE commits before sync.
+  const tx = database.transaction('outbox', 'readwrite');
+  const current = parseOptionalOperation(await tx.store.get(entry.noteId));
+  const owned = current?.mutationId === entry.mutationId;
+  if (owned && !current.recoveryMedia?.every(item => item.bytes !== undefined)) {
+    await tx.store.put({ ...current, recoveryMedia: staged });
+  }
+  await tx.done;
+  return owned;
+}
+
+async function cloneAsConflict(note: LocalNote, protectedMedia?: RecoveryMedia) {
   const database = await getDatabase();
   const id = crypto.randomUUID();
   const images: Array<LocalImage> = [];
   const blobs: Array<{ blobId: string; blob: Blob }> = [];
   const missingAttachments: Array<string> = [];
   const attachmentIds: Record<string, string | null> = {};
+  const recoveryMedia: RecoveryMedia = [];
   for (const image of note.images) {
-    const blob = await conflictBytes(database, image.blobId ? [image.blobId] : [], image.url || `/api/images/${image.id}`);
+    const blob = protectedMedia?.find(item => item.kind === 'images' && item.id === image.id)?.bytes ?? await conflictBytes(database, image.blobId ? [image.blobId] : [], image.url || `/api/images/${image.id}`);
+    recoveryMedia.push({ kind: 'images', id: image.id, bytes: blob ?? null });
     if (!blob) {missingAttachments.push(image.alt || 'Image'); attachmentIds[image.id] = null; continue;}
     const imageId = crypto.randomUUID();
     attachmentIds[image.id] = imageId;
@@ -721,7 +767,8 @@ async function cloneAsConflict(note: LocalNote) {
   }
   const audio: Array<LocalAudio> = [];
   for (const attachment of note.audio) {
-    const blob = await conflictBytes(database, audioBlobKeys(attachment), attachment.url || `/api/audio/${attachment.id}`);
+    const blob = protectedMedia?.find(item => item.kind === 'audio' && item.id === attachment.id)?.bytes ?? await conflictBytes(database, audioBlobKeys(attachment), attachment.url || `/api/audio/${attachment.id}`);
+    recoveryMedia.push({ kind: 'audio', id: attachment.id, bytes: blob ?? null });
     if (!blob) {missingAttachments.push(attachment.name || 'Audio'); attachmentIds[attachment.id] = null; continue;}
     const audioId = crypto.randomUUID();
     attachmentIds[attachment.id] = audioId;
@@ -731,11 +778,12 @@ async function cloneAsConflict(note: LocalNote) {
   }
   const now = new Date().toISOString();
   const warning = missingAttachments.length ? `\n\nAttachments no longer available to copy: ${missingAttachments.join(', ')}.` : '';
-  const copy: LocalNote = { ...note, id, title: conflictTitle(note.title), body: note.body.length + warning.length <= 20_000 ? note.body + warning : note.body, images, audio, version: 0, createdAt: now, updatedAt: now };
-  return { note: copy, blobs, missingAttachments, attachmentIds, operation: { noteId: id, type: 'save' as const, expectedVersion: 0, mutationId: crypto.randomUUID() } };
+  const bodySuffix = note.body.length + warning.length <= 20_000 ? warning : '';
+  const copy: LocalNote = { ...note, id, title: conflictTitle(note.title), body: projectBody(note.body, bodySuffix), images, audio, version: 0, createdAt: now, updatedAt: now };
+  return { note: copy, bodySuffix, blobs, recoveryMedia, missingAttachments, attachmentIds, operation: { noteId: id, type: 'save' as const, expectedVersion: 0, mutationId: crypto.randomUUID() } };
 }
 
-const editorRedirectSchema = z.object({ id: z.string(), attachments: z.record(z.string(), z.string().nullable()), deleted: z.boolean().optional() });
+const editorRedirectSchema = z.object({ id: z.string(), attachments: z.record(z.string(), z.string().nullable()), bodySuffix: z.string().max(20_000).optional(), deleted: z.boolean().optional() });
 type EditorRedirect = z.infer<typeof editorRedirectSchema>;
 type MetaReader = Pick<IDBPObjectStore<LocalDatabase, ['meta'], 'meta'>, 'get'>;
 const redirectKey = (session: string, id: string) => `editorRedirect:${session}:${id}`;
@@ -787,13 +835,22 @@ function reconcileAttachments<T extends { id: string; blobId?: string }>(local: 
   return local.map(attachment => attachment.blobId ? byId.get(attachment.id) ?? attachment : attachment);
 }
 
+// A live editor of the source does not display the fork's generated notice.
+// Apply the publication transform to its input as well as its baseline. An
+// editor opened directly on the fork edits the real body without a transform.
+function projectBody(body: string, suffix?: string) {
+  if (!suffix || body.endsWith(suffix)) {return body;}
+  if (body.length + suffix.length > 20_000) {throw new Error('The note and its attachment recovery notice exceed 20,000 characters. Shorten the note or reopen the copy.');}
+  return body + suffix;
+}
+
 function forkBaseline(base: LocalNote, target: EditorRedirect): LocalNote {
   const mapped = <T extends { id: string }>(items: Array<T>) => items.flatMap(item => {
     const id = target.attachments[item.id];
     return id === null ? [] : [{ ...item, id: id ?? item.id }];
   });
   // A fork starts as a local v0. Never transfer the source's version to it.
-  return { ...base, id: target.id, version: 0, title: conflictTitle(base.title), images: mapped(base.images), audio: mapped(base.audio) };
+  return { ...base, id: target.id, version: 0, title: conflictTitle(base.title), body: projectBody(base.body, target.bodySuffix), images: mapped(base.images), audio: mapped(base.audio) };
 }
 
 function contentKey(note: LocalNote) {
