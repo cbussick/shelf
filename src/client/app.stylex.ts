@@ -38,7 +38,7 @@ export const styles = create({
   board: { '--columns': 4, display: 'grid', gridTemplateColumns: 'repeat(var(--columns), minmax(0, 1fr))', gridAutoRows: '1px', columnGap: 20, margin: 0, padding: 0, listStyle: 'none', alignItems: 'start', '@media (min-width: 701px) and (max-width: 1100px)': { '--columns': 3, columnGap: 16 }, '@media (max-width: 700px)': { '--columns': 2, columnGap: 12 } },
   dropTarget: { outline: `2px dashed ${colors.green}`, outlineOffset: 3, borderRadius: 14 },
   dragPlaceholder: { opacity: 0.18 },
-  noteItem: { minWidth: 0, position: 'relative', '@media (hover: hover) and (pointer: fine)': { '--pin-opacity': 0, ':hover': { '--pin-opacity': 1 }, ':focus-within': { '--pin-opacity': 1 } } },
+  noteItem: { minWidth: 0, position: 'relative', '@media (hover: hover) and (pointer: fine)': { ':hover': { '--pin-opacity': 1 }, ':focus-within': { '--pin-opacity': 1 } } },
   // Keep one compact status slot even when no indicator is rendered. The slot
   // replaces content padding, so sync updates never change masonry geometry.
   noteCard: { '--note-status-height': '20px', width: '100%', display: 'block', padding: '0 0 var(--note-status-height)', borderRadius: 14, backgroundColor: 'var(--note-color)', borderWidth: 1, borderStyle: 'solid', borderColor: '#26363013', overflow: 'clip', textAlign: 'left', position: 'relative', userSelect: 'none', cursor: 'grab', ':active': { cursor: 'grabbing' }, ':hover': { boxShadow: '0 4px 16px #2538300c', borderColor: '#26363040' }, '@media (max-width: 700px)': { '--note-status-height': '18px', borderRadius: 11 } },
@@ -47,7 +47,7 @@ export const styles = create({
   noteLink: { position: 'relative', zIndex: 1, pointerEvents: 'auto', color: colors.green, textDecoration: 'underline', textUnderlineOffset: 2, cursor: 'pointer', ':focus-visible': { outline: `2px solid ${colors.green}`, outlineOffset: 2 } },
   paper: { '--note-color': colors.paper }, butter: { '--note-color': colors.butter }, mint: { '--note-color': colors.mint }, lilac: { '--note-color': colors.lilac }, peach: { '--note-color': colors.peach },
   blue: { '--note-color': colors.blue }, orange: { '--note-color': colors.orange }, rose: { '--note-color': colors.rose },
-  noteContent: { display: 'block', padding: '22px 23px 0', paddingRight: 54, '@media (max-width: 700px)': { padding: '48px 14px 0', paddingRight: 14 }, '@media (hover: none), (pointer: coarse)': { paddingTop: 48, paddingRight: 14 } },
+  noteContent: { display: 'block', padding: '22px 23px 0', paddingRight: 54, '@media (max-width: 700px)': { padding: '48px 14px 0', paddingRight: 14 }, '@media (hover: none), (pointer: coarse)': { paddingTop: 14, paddingRight: 14 } },
   imageContent: { padding: '15px 20px 0', paddingRight: 54, '@media (max-width: 700px)': { padding: '12px 13px 0', paddingRight: 13 }, '@media (hover: none), (pointer: coarse)': { paddingRight: 13 } },
   noteTitle: { display: '-webkit-box', WebkitBoxOrient: 'vertical', WebkitLineClamp: 2, overflow: 'hidden', fontSize: 17, fontWeight: 800, lineHeight: 1.5, marginBottom: 9, letterSpacing: -.25, overflowWrap: 'anywhere', '@media (max-width: 700px)': { fontSize: 15 }, '@media (max-width: 360px)': { fontSize: 14 } },
   noteBody: { display: '-webkit-box', WebkitBoxOrient: 'vertical', WebkitLineClamp: 4, overflow: 'hidden', fontSize: 14, lineHeight: 1.85, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', '@media (max-width: 360px)': { fontSize: 13 } },
@@ -63,7 +63,7 @@ export const styles = create({
   mosaicOpen: { display: 'block', width: '100%', height: '100%', padding: 0, ':focus-visible': { outline: `3px solid ${colors.green}`, outlineOffset: -3 } },
   mosaicMore: { position: 'absolute', right: 6, bottom: 6, display: 'flex', alignItems: 'center', gap: 5, padding: '5px 7px', borderRadius: 6, backgroundColor: '#263630e0', color: '#fff', fontSize: 11, lineHeight: 1.2, pointerEvents: 'none', '@media (max-width: 700px)': { right: 3, bottom: 3, padding: 4, gap: 3, fontSize: 10 } },
   pin: { position: 'absolute', right: 6, top: 4, width: 44, height: 44, display: 'grid', placeItems: 'center', borderRadius: 8, color: colors.muted, backgroundColor: '#ffffffc9', ':hover': { backgroundColor: '#e6ebe8' } },
-  pinVisibility: { '@media (hover: hover) and (pointer: fine)': { opacity: 'var(--pin-opacity)' }, ':focus-visible': { opacity: 1 } },
+  pinVisibility: { opacity: 'var(--pin-opacity, 0)', pointerEvents: { default: 'none', '@media (hover: hover) and (pointer: fine)': 'auto' }, ':focus-visible': { opacity: 1, pointerEvents: 'auto' } },
   pinned: { color: colors.green },
   contextMenu: { position: 'fixed', zIndex: 40, width: 176, maxWidth: 'calc(100dvw - 16px)', maxHeight: 'calc(100dvh - 16px)', overflowY: 'auto', padding: 6, border: `1px solid ${colors.line}`, borderRadius: 10, backgroundColor: '#fff', boxShadow: '0 12px 32px #18251e30' },
   contextMenuItem: { display: 'flex', alignItems: 'center', gap: 8, width: '100%', minHeight: 40, paddingInline: 12, textAlign: 'left', borderRadius: 6, fontSize: 13, color: colors.ink, ':hover': { backgroundColor: '#edf0ee' }, ':focus-visible': { outline: `2px solid ${colors.green}`, outlineOffset: -2 } },

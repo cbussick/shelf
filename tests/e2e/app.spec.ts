@@ -340,31 +340,29 @@ test('pins from the board and shows pin controls on hover for both groups', asyn
 test.describe('touch note pins', () => {
   test.use({ hasTouch: true, isMobile: true, viewport: { width: 390, height: 844 } });
 
-  test('shows working board pins on touch and lets a note be pinned after opening it', async ({ page }) => {
+  test('hides board pins on touch and lets the editor pin and unpin', async ({ page }) => {
     await page.goto('/');
     await page.getByRole('button', { name: 'New note' }).tap();
     await page.getByRole('textbox', { name: 'Title' }).fill('Mobile pin test');
     await page.getByRole('button', { name: 'Close note' }).tap();
 
     const card = page.getByRole('button', { name: 'Open note: Mobile pin test' });
-    const boardPin = page.getByRole('button', { name: 'Pin note: Mobile pin test', includeHidden: true });
-    await expect(boardPin).toBeVisible();
-    await boardPin.tap();
-    const boardUnpin = page.getByRole('button', { name: 'Unpin note: Mobile pin test', exact: true });
-    await expect(boardUnpin).toHaveAttribute('aria-pressed', 'true');
-    await expect(page.getByRole('dialog', { name: 'Edit note' })).not.toBeVisible();
-    await boardUnpin.tap();
-    await expect(boardPin).toHaveAttribute('aria-pressed', 'false');
-    await card.tap();
     const editor = page.getByRole('dialog', { name: 'Edit note' });
-    const editorPin = editor.getByRole('button', { name: 'Pin note' });
-    await expect(editorPin).toBeVisible();
-    await editorPin.tap();
-    await expect(editor.getByRole('button', { name: 'Unpin note' })).toHaveAttribute('aria-pressed', 'true');
-    await editor.getByRole('button', { name: 'Close note' }).tap();
-    await expect(page.getByRole('heading', { name: 'Pinned', exact: true })).toBeVisible();
-    await expect(boardUnpin).toBeVisible();
-    await expect(boardUnpin).toHaveAttribute('aria-pressed', 'true');
+    const pinnedHeading = page.getByRole('heading', { name: 'Pinned', exact: true });
+    for (const action of ['Pin', 'Unpin']) {
+      const boardPin = page.getByRole('button', { name: `${action} note: Mobile pin test`, exact: true });
+      await expect(boardPin).toHaveCSS('opacity', '0');
+      const box = (await card.boundingBox())!;
+      await card.tap({ position: { x: box.width - 22, y: 22 } });
+      await editor.getByRole('button', { name: `${action} note`, exact: true }).tap();
+      await editor.getByRole('button', { name: 'Close note' }).tap();
+      await expect(pinnedHeading).toHaveCount(action === 'Pin' ? 1 : 0);
+    }
+    await card.focus();
+    await page.keyboard.press('Tab');
+    const pin = page.getByRole('button', { name: 'Pin note: Mobile pin test', exact: true });
+    await expect(pin).toBeFocused();
+    await expect(pin).toHaveCSS('opacity', '1');
   });
 });
 
