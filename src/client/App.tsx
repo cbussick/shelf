@@ -24,7 +24,7 @@ import { clearPreparedDocuments } from './prepared-documents';
 import { NoteContextMenu } from './components/NoteContextMenu';
 import type { MenuTarget } from './components/NoteContextMenu';
 import { clearShares, discardShare, getShare } from './incoming-share';
-import { clearLocalData, deleteLocalNote, hasLocalData, localNotes, localSyncOverview, noteSyncState, pendingLocalChanges, reorderLocalNotes, saveLocalNote, setLocalNotePinned, syncNotes } from './local-store';
+import { clearLocalDataIfSynced, deleteLocalNote, hasLocalData, localNotes, localSyncOverview, noteSyncState, pendingLocalChanges, reorderLocalNotes, saveLocalNote, updateBoardField, syncNotes } from './local-store';
 import type { LocalNote, PendingNoteSync } from './local-store';
 
 type SyncState = 'connecting' | 'syncing' | 'synced' | 'local' | 'offline' | 'error';
@@ -344,7 +344,7 @@ function NotesApp({ offlineEntry, locked, onSessionExpired, onLogout }: { offlin
   };
   const pin = useCallback((note: LocalNote) => {
     void (async () => {
-      const exists = await persist(() => setLocalNotePinned(note.id, !note.pinned));
+      const exists = await persist(() => updateBoardField(note.id, { pinned: !note.pinned }));
       setNotes(await localNotes());
       void synchronize();
       if (!exists) { notify('This note no longer exists.'); return; }
@@ -354,9 +354,10 @@ function NotesApp({ offlineEntry, locked, onSessionExpired, onLogout }: { offlin
   }, [notify, synchronize, persist]);
   const changeColor = async (note: LocalNote, color: NoteColor) => {
     try {
-      const current = (await localNotes()).find(item => item.id === note.id);
-      if (!current || current.color === color) {return;}
-      await save({ ...current, color, retainedImages: current.images, newImages: [], retainedAudio: current.audio, newAudio: [] });
+      const exists = await persist(() => updateBoardField(note.id, { color }));
+      setNotes(await localNotes());
+      if (!exists) {notify('This note no longer exists.'); return;}
+      void synchronize();
     } catch { notify('Could not change note color. Try again.'); }
   };
   const reorder = useCallback((source: string, target: string) => {
@@ -405,7 +406,11 @@ function NotesApp({ offlineEntry, locked, onSessionExpired, onLogout }: { offlin
   const logout = async () => {
     if (unsaved.current) {return notify('Save your latest changes before signing out.');}
     if (await pendingLocalChanges()) {return notify('Wait for your notes to finish syncing before signing out.');}
-    await api.logout(); clearPreparedDocuments(); await clearLocalData(); await clearShares(); onLogout();
+    await api.logout(); clearPreparedDocuments();
+    const cleared = await clearLocalDataIfSynced();
+    if (cleared) {await clearShares();}
+    onLogout();
+    if (!cleared) {notify('Changes were saved during sign-out. Sign in to sync them.');}
   };
 
   const status = localWrites ? { label: 'Saving…', copy: 'Saving the latest changes on this device.', icon: 'clock' as const } : syncStatus(syncState, pending);

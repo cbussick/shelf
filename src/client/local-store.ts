@@ -131,11 +131,20 @@ export async function hasLocalData(): Promise<boolean> {
   return z.boolean().catch(false).parse(await (await getDatabase()).get('meta', 'initialized'));
 }
 
-export async function clearLocalData(): Promise<void> {
+// The earlier UI check cannot authorize destruction after a network round trip.
+// A checkpoint before this transaction is protected; a writer after it is not erased.
+export async function clearLocalDataIfSynced(): Promise<boolean> {
   const database = await getDatabase();
   const transaction = database.transaction(['notes', 'outbox', 'blobs', 'meta'], 'readwrite');
+  const [count, order] = await Promise.all([transaction.objectStore('outbox').count(), transaction.objectStore('meta').get('pendingOrder')]);
+  if (count || order) {
+    await transaction.objectStore('meta').delete('initialized');
+    await transaction.done;
+    return false;
+  }
   await Promise.all((['notes', 'outbox', 'blobs', 'meta'] as const).map(name => transaction.objectStore(name).clear()));
   await transaction.done;
+  return true;
 }
 
 export async function saveLocalNote(value: {
@@ -257,16 +266,16 @@ export async function saveLocalNote(value: {
 
 // A board action owns just this field. The rendered card can predate an edit
 // (or deletion) in another tab, so never use it as the checkpoint payload.
-export async function setLocalNotePinned(id: string, pinned: boolean): Promise<boolean> {
+export async function updateBoardField(id: string, field: { pinned: boolean } | { color: NoteColor }): Promise<boolean> {
   const database = await getDatabase();
   const transaction = database.transaction(['notes', 'outbox'], 'readwrite');
   const notes = transaction.objectStore('notes');
   const outbox = transaction.objectStore('outbox');
   const current = parseOptionalNote(await notes.get(id));
-  if (current && current.pinned !== pinned) {
+  if (current && ('pinned' in field ? current.pinned !== field.pinned : current.color !== field.color)) {
     const pending = parseOptionalOperation(await outbox.get(id));
     const operation = { noteId: id, type: 'save', expectedVersion: pending?.expectedVersion ?? current.version, mutationId: crypto.randomUUID() };
-    await notes.put({ ...current, pinned, updatedAt: new Date().toISOString() });
+    await notes.put({ ...current, ...field, updatedAt: new Date().toISOString() });
     await outbox.put(operation);
   }
   await transaction.done;
@@ -307,6 +316,12 @@ export async function deleteLocalNote(note: LocalNote, editorSession?: string): 
   for (const image of attachments.images) {if (image.blobId) {await transaction.objectStore('blobs').delete(image.blobId);}}
   for (const audio of attachments.audio) {for (const key of audioBlobKeys(audio)) {await transaction.objectStore('blobs').delete(key);}}
   await transaction.done;
+}
+
+async function acknowledgeDelete(database: IDBPDatabase<LocalDatabase>, id: string, mutationId: string) {
+  const tx = database.transaction('outbox', 'readwrite');
+  if (parseOptionalOperation(await tx.store.get(id))?.mutationId === mutationId) {await tx.store.delete(id);}
+  await tx.done;
 }
 
 async function recordSyncError(entry: z.infer<typeof outboxSchema>, error?: string) {
@@ -401,8 +416,7 @@ export async function syncNotes(onProgress?: () => Promise<void>, onUploadChange
         continue;
       }
       database = await getDatabase();
-      const latestOperation = parseOptionalOperation(await database.get('outbox', entry.noteId));
-      if (latestOperation?.mutationId === entry.mutationId) {await database.delete('outbox', entry.noteId);}
+      await acknowledgeDelete(database, entry.noteId, entry.mutationId);
       await onProgress?.();
     } catch (error) {
       if (error instanceof ApiError && error.status === 409 && note && entry.type === 'save') {
@@ -458,7 +472,7 @@ export async function syncNotes(onProgress?: () => Promise<void>, onUploadChange
       }
       if (error instanceof ApiError && error.status === 409 && entry.type === 'delete') {
         conflict = true;
-        await database.delete('outbox', entry.noteId);
+        await acknowledgeDelete(await getDatabase(), entry.noteId, entry.mutationId);
         continue;
       }
       await reportSyncFailure(entry, error, onProgress);
