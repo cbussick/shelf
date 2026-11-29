@@ -55,7 +55,7 @@ export type Note = z.infer<typeof noteSchema>;
 
 export const noteListResponseSchema = z.object({ notes: z.array(noteSchema) });
 export const noteResponseSchema = z.object({ note: noteSchema });
-export const errorResponseSchema = z.object({ error: z.string(), issues: z.unknown().optional(), note: noteSchema.optional() });
+export const errorResponseSchema = z.object({ error: z.string(), issues: z.unknown().optional(), note: noteSchema.optional(), createId: z.uuid().optional() });
 
 export const noteWriteSchema = z.object({
   id: z.uuid(),
@@ -64,6 +64,8 @@ export const noteWriteSchema = z.object({
   color: noteColorSchema,
   pinned: z.boolean(),
   expectedVersion: z.number().int().nonnegative(),
+  // Stable across revisions of a not-yet-acknowledged first create.
+  createId: z.uuid().optional(),
   // A durable local note may be cleared before it ever reaches the server.
   checkpointed: z.boolean().optional(),
   retainedImageIds: z.array(z.uuid()).max(6).refine(ids => new Set(ids).size === ids.length),
@@ -85,7 +87,7 @@ export type NoteWrite = z.infer<typeof noteWriteSchema>;
 export const orderStampSchema = z.object({ device: z.uuid(), revision: z.number().int().positive() });
 export const reorderNotesSchema = z.object({ ids: z.array(z.uuid()).max(10_000).refine(ids => new Set(ids).size === ids.length), stamp: orderStampSchema.optional() });
 // Offline notes can be deleted before their first save reaches the server.
-// Version zero is a no-op for a missing note; existing notes still conflict.
+// An absent row is a no-op unless retireId also cancels future creates.
 export const deleteNoteSchema = z.object({ expectedVersion: z.number().int().nonnegative(), retireId: z.boolean().optional() });
 export const noteIdParamsSchema = z.object({ id: z.uuid() });
 

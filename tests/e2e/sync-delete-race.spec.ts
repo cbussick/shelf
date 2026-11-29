@@ -44,6 +44,39 @@ for (const laterEdit of [false, true]) {
   });
 }
 
+for (const remoteEdit of [false, true]) {
+  test(`cross-tab delete while first create reply is held: ${remoteEdit ? 'preserve a later server edit' : 'finish deleting our creation'}`, async ({ page, context, request }) => {
+    await page.goto('/'); await expect(page.getByRole('button', { name: 'Synced', exact: true })).toBeVisible();
+    let release!: () => void, arrive!: () => void;
+    const resume = new Promise<void>(resolve => {release = resolve;});
+    const arrived = new Promise<void>(resolve => {arrive = resolve;});
+    await page.route('**/api/notes/*', async route => {
+      const reply = await route.fetch(); expect(reply.status()).toBe(201);
+      arrive(); await resume; await route.fulfill({ response: reply });
+    }, { times: 1 });
+    await page.getByRole('button', { name: 'New note' }).click();
+    await page.getByRole('textbox', { name: 'Title' }).fill('Created here');
+    await page.getByRole('button', { name: 'Close note', exact: true }).click(); await arrived;
+    const [first] = await readNotes(request);
+    try {
+      const b = await context.newPage(); await b.route('**/api/notes/*', r => r.request().method() === 'PUT' ? r.abort() : r.continue());
+      await b.goto('/'); const card = b.getByRole('button', { name: 'Open note: Created here' }); await expect(card).toBeVisible();
+      if (remoteEdit) {
+        const reply = await request.put(`/api/notes/${first.id}`, { multipart: { payload: JSON.stringify({ ...first, title: 'Remote v2', expectedVersion: 1, retainedImageIds: [] }) } });
+        expect(reply.status()).toBe(200);
+      }
+      await card.click({ button: 'right' }); await b.getByRole('menuitem', { name: 'Delete', exact: true }).click();
+      const firstDelete = b.waitForResponse(r => r.request().method() === 'DELETE');
+      await b.getByRole('button', { name: 'Delete note', exact: true }).click();
+      expect((await firstDelete).status()).toBe(409); // A version mismatch is never a successful delete.
+      await expect(b.getByRole('button', { name: 'Synced', exact: true })).toBeVisible(); await b.close();
+    } finally {release();}
+    await expect(page.getByRole('button', { name: 'Synced', exact: true })).toBeVisible();
+    expect((await readNotes(request)).map(n => [n.id,n.title])).toEqual(remoteEdit ? [[first.id,'Remote v2']] : []);
+    await expect(page.locator('[data-note-id]')).toHaveCount(remoteEdit ? 1 : 0);
+  });
+}
+
 test('sync recovers after creating and deleting a note offline', async ({ page, context }) => {
   await page.goto('/');
   await expect(page.getByRole('button', { name: 'Synced', exact: true })).toBeVisible();

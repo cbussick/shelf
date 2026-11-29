@@ -13,7 +13,7 @@ export type LocalNote = Omit<Note, 'images' | 'audio' | 'version'> & { images: A
 const localImageSchema = imageSchema.extend({ url: z.string(), blobId: z.string().optional() });
 const localAudioSchema = audioSchema.extend({ url: z.string(), blobId: z.string().optional() });
 const localNoteSchema = noteSchema.omit({ images: true, audio: true, version: true, position: true }).extend({ images: z.array(localImageSchema).max(6), audio: z.array(localAudioSchema).default([]), version: z.number().int().nonnegative(), position: z.number().int().default(0) });
-const outboxSchema = z.object({ noteId: z.uuid(), type: z.enum(['save', 'delete']), expectedVersion: z.number().int().nonnegative(), mutationId: z.uuid(), editorSession: z.string().optional(), error: z.string().max(4000).optional() });
+const outboxSchema = z.object({ noteId: z.uuid(), type: z.enum(['save', 'delete']), expectedVersion: z.number().int().nonnegative(), mutationId: z.uuid(), createId: z.uuid().optional(), editorSession: z.string().optional(), error: z.string().max(4000).optional() });
 const parseNote = (value: unknown) => localNoteSchema.parse(value);
 const parseOperation = (value: unknown) => outboxSchema.parse(value);
 const parseOptionalNote = (value: unknown) => value === undefined ? undefined : parseNote(value);
@@ -277,7 +277,7 @@ export async function saveLocalNote(value: {
   for (const image of current?.images ?? []) {if (image.blobId && !reconciledImages.some(item => item.id === image.id)) {await transaction.objectStore('blobs').delete(image.blobId);}}
   await notes.put(note);
   if (value.shareId) {await transaction.objectStore('meta').put(id, `share:${value.shareId}`);}
-  await outbox.put({ noteId: id, type: 'save', expectedVersion, mutationId: crypto.randomUUID(), editorSession: value.editorSession });
+  await outbox.put({ noteId: id, type: 'save', expectedVersion, createId: existingOperation?.createId ?? existingOperation?.mutationId, mutationId: crypto.randomUUID(), editorSession: value.editorSession });
   await transaction.objectStore('meta').put(true, 'initialized');
   await transaction.done;
   return note;
@@ -293,7 +293,7 @@ export async function updateBoardField(id: string, field: { pinned: boolean } | 
   const current = parseOptionalNote(await notes.get(id));
   if (current && ('pinned' in field ? current.pinned !== field.pinned : current.color !== field.color)) {
     const pending = parseOptionalOperation(await outbox.get(id));
-    const operation = { noteId: id, type: 'save', expectedVersion: pending?.expectedVersion ?? current.version, mutationId: crypto.randomUUID() };
+    const operation = { noteId: id, type: 'save', expectedVersion: pending?.expectedVersion ?? current.version, createId: pending?.createId ?? pending?.mutationId, mutationId: crypto.randomUUID() };
     await notes.put({ ...current, ...field, updatedAt: new Date().toISOString() });
     await outbox.put(operation);
   }
@@ -342,17 +342,21 @@ export async function deleteLocalNote(note: LocalNote, editorSession?: string): 
   // A version-zero save may already be in flight. Keep its deletion queued so
   // the server acknowledgement can advance the expected version before deleting.
   if (!current?.version && !operation) {await outbox.delete(note.id);}
-  else {await outbox.put({ noteId: note.id, type: 'delete', expectedVersion: operation?.expectedVersion ?? current?.version ?? note.version, mutationId: crypto.randomUUID() });}
+  else {await outbox.put({ noteId: note.id, type: 'delete', expectedVersion: operation?.expectedVersion ?? current?.version ?? note.version, createId: operation?.createId ?? operation?.mutationId, mutationId: crypto.randomUUID() });}
   const attachments = current ?? (redirect.path.length ? { images: [], audio: [] } : note);
   for (const image of attachments.images) {if (image.blobId) {await transaction.objectStore('blobs').delete(image.blobId);}}
   for (const audio of attachments.audio) {for (const key of audioBlobKeys(audio)) {await transaction.objectStore('blobs').delete(key);}}
   await transaction.done;
 }
 
-async function acknowledgeDelete(database: IDBPDatabase<LocalDatabase>, id: string, mutationId: string) {
+async function acknowledgeDelete(database: IDBPDatabase<LocalDatabase>, id: string, mutationId: string, matchedCreate = false) {
   const tx = database.transaction(['outbox', 'meta'], 'readwrite');
   const outbox = tx.objectStore('outbox');
-  if (parseOptionalOperation(await outbox.get(id))?.mutationId === mutationId) {await outbox.delete(id);}
+  const latest = parseOptionalOperation(await outbox.get(id));
+  if (latest?.mutationId === mutationId) {
+    if (matchedCreate) {await outbox.put({ ...latest, expectedVersion: 1 });}
+    else {await outbox.delete(id);}
+  }
   await tx.objectStore('meta').delete('activePull');
   await tx.done;
 }
@@ -408,6 +412,7 @@ export async function syncNotes(onProgress?: () => Promise<void>, onUploadChange
         const result = await api.saveNote({
           id: note.id, title: note.title, body: note.body, color: note.color, pinned: note.pinned,
           expectedVersion: entry.expectedVersion, checkpointed: true,
+          createId: entry.expectedVersion === 0 ? entry.createId ?? entry.mutationId : undefined,
           retainedImageIds,
           newImageIds: localImages.map(image => image.id),
           imageRotations: note.images.map(image => ({ id: image.id, rotation: image.rotation })),
@@ -516,7 +521,12 @@ export async function syncNotes(onProgress?: () => Promise<void>, onUploadChange
       }
       if (error instanceof ApiError && error.status === 409 && entry.type === 'delete') {
         conflict = true;
-        await acknowledgeDelete(await getDatabase(), entry.noteId, entry.mutationId);
+        const reply = errorResponseSchema.safeParse(error.body);
+        // Acknowledge our own first PUT on behalf of its still-pending DELETE.
+        // The retry is a normal version-1 compare/delete: a later edit still wins.
+        const matched = entry.expectedVersion === 0 && entry.createId !== undefined && reply.success &&
+          reply.data.createId === entry.createId && reply.data.note?.id === entry.noteId && reply.data.note.version === 1;
+        await acknowledgeDelete(await getDatabase(), entry.noteId, entry.mutationId, matched);
         continue;
       }
       await reportSyncFailure(entry, error, onProgress);

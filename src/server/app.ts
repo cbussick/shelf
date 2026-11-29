@@ -257,6 +257,7 @@ export function createApp(database: AppDatabase, environment: Environment, log: 
           if (!first) { throw new Error('The note position aggregate returned no row.'); }
           database.prepare('INSERT INTO notes (id,title,body,color,pinned,created_at,updated_at,version,position) VALUES (?,?,?,?,?,?,?,1,?)')
             .run(id, input.title, input.body, input.color, Number(input.pinned), now, now, (first.position ?? 0) - 1);
+          if (input.createId) {database.prepare('INSERT INTO note_creations(note_id,create_id) VALUES (?,?)').run(id, input.createId);}
         }
         const oldImages = database.prepare<Array<unknown>, { id: string; filename: string }>('SELECT id, filename FROM images WHERE note_id=?').all(id);
         const removed = oldImages.filter(image => !retained.has(image.id));
@@ -290,7 +291,11 @@ export function createApp(database: AppDatabase, environment: Environment, log: 
     const { expectedVersion, retireId } = deleteNoteSchema.parse(request.body);
     const files = database.transaction(() => {
       const current = readNote(database, id);
-      if (current && current.version !== expectedVersion) {throw new NoteConflictError(current);}
+      if (current && current.version !== expectedVersion) {
+        const creation = expectedVersion === 0 && current.version === 1
+          ? database.prepare<[string], { create_id: string }>('SELECT create_id FROM note_creations WHERE note_id=?').get(id) : undefined;
+        throw new NoteConflictError(current, creation?.create_id);
+      }
       // Unlike a legacy delete-if-present, local-first deletion also cancels
       // creates for this UUID that have not reached SQLite yet.
       if (retireId) {database.prepare('INSERT OR IGNORE INTO retired_note_ids(id) VALUES (?)').run(id);}
@@ -307,7 +312,7 @@ export function createApp(database: AppDatabase, environment: Environment, log: 
 
   app.use('/api', (_request, response) => response.status(404).json({ error: 'Not found.' }));
   app.use((error: unknown, _request: Request, response: Response, _next: NextFunction) => {
-    if (error instanceof NoteConflictError) {return response.status(409).json({ error: 'This note changed on another device.', note: error.note });}
+    if (error instanceof NoteConflictError) {return response.status(409).json({ error: 'This note changed on another device.', note: error.note, createId: error.createId });}
     if (error instanceof ClientError) {return response.status(400).json({ error: error.message });}
     recordRequestError(response, error);
     if (error instanceof ZodError) {return response.status(400).json({ error: 'Invalid request.', issues: error.issues });}
@@ -339,5 +344,5 @@ function rejectCrossSiteRequests(request: Request, response: Response, next: Nex
 
 class ClientError extends Error {}
 class NoteConflictError extends Error {
-  constructor(readonly note: Note | undefined) { super('This note changed on another device.'); }
+  constructor(readonly note: Note | undefined, readonly createId?: string) { super('This note changed on another device.'); }
 }
