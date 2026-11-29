@@ -41,6 +41,10 @@ OUT=$(mktemp -d) bash docs/state-machines/check.sh
 
 Do not rebuild while serving browser tests. The runner defaults to `npm exec --yes --package=everystate@0.4.1 -- everystate`; for an installed copy set `EVERYSTATE=/absolute/path/to/node_modules/.bin/everystate`. It checks the banner, writes every cfg and log under `OUT`, and runs `everystate -workers 1 -config <tag>.cfg <Module>.tla`. A control must violate the named invariant, not merely exit nonzero. The final model suite used the installed Matt Carey npm CLI: **13 modules, 33 configs: 18 passing implementation configurations and 15 deliberately failing controls.** The original Pin, conflict-copy, checkpoint, guarded-close and lock checks retain their properties and sensitivity controls.
 
+## Final verification
+
+With all repairs present: production build, typecheck, lint, both Knip modes and **85/85 unit tests passed**. The full repository Playwright run (`--workers=2`, including its build) passed **272/272** tests in 8.5 minutes, without retries. The separate focused replay passed **16/16**: the two Pin regressions, eleven promoted cases and three fresh interaction cases. The 18 positive model configs all exited 0; only the 15 named controls exited 12. The first full-suite attempt during development was interrupted for the request-delivery repair; these counts are from a clean final suite, not combined partial runs.
+
 ## Limits and leads, not additional confirmed loss cases
 
 Checks cover specified finite interleavings, real local IndexedDB/SQLite and Chromium with injected delays. They do not establish liveness under indefinite disconnection, crash or eviction durability, arbitrary numbers of writers, compatibility guarantees for a mixed fleet, or OS-level share/capture behavior. The order model does not decide which independent *devices* should win simultaneous moves. Clock rows and share receipts are small durable metadata, not a tested long-term retention policy. The original audit's generic delete-conflict toast and retry wording remain separate UX leads, not proof of another lost mutation. This is not a security audit.
