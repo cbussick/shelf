@@ -3,6 +3,53 @@ import { test, expect } from '../fixtures/isolated-test';
 import { readNotes } from '../fixtures/note-responses';
 import { readReplica } from '../fixtures/replica';
 
+test('a queued retirement preserves its server-only image across failed recovery and reload', async ({ page, context, request }) => {
+  const bytes = await readFile('tests/fixtures/image.jpg');
+  await page.goto('/'); await expect(page.getByRole('button', { name: 'Synced', exact: true })).toBeVisible();
+  let arrive!: () => void, release!: () => void;
+  const arrived = new Promise<void>(r => {arrive = r;}), resume = new Promise<void>(r => {release = r;});
+  await page.route('**/api/notes/*', async route => {
+    const response = await route.fetch(); expect(response.status()).toBe(201);
+    arrive(); await resume; await route.fulfill({ response });
+  }, { times: 1 });
+  await page.locator('input[type=file]').last().setInputFiles('tests/fixtures/image.jpg');
+  await page.getByRole('textbox', { name: 'Title' }).fill('Original photo');
+  await page.getByRole('button', { name: 'Close note', exact: true }).click(); await arrived;
+  const [original] = await readNotes(request);
+  const photo = `**${original.images[0].url}`;
+  const reader = await context.newPage(), writer = await context.newPage();
+  await page.route(photo, route => route.fulfill({ status: 503 }));
+  try {
+    for (const tab of [reader, writer]) {
+      await tab.route('**/api/notes/*', route => route.abort()); await tab.route(photo, route => route.abort());
+      await tab.goto('/'); await expect(tab.getByRole('button', { name: 'Open note: Original photo' })).toBeVisible();
+    }
+    await writer.getByRole('button', { name: 'Open note: Original photo' }).click();
+    await reader.getByRole('button', { name: 'Open note: Original photo' }).click({ button: 'right' });
+    await reader.getByRole('menuitem', { name: 'Delete', exact: true }).click();
+    const blocked = reader.waitForEvent('requestfailed', r => r.method() === 'DELETE');
+    await reader.getByRole('button', { name: 'Delete note', exact: true }).click(); await blocked; await reader.close();
+    await writer.getByRole('textbox', { name: 'Title' }).fill('Later with photo');
+    await writer.getByRole('button', { name: 'Close note', exact: true }).click();
+    await expect(writer.getByRole('button', { name: 'Open note: Later with photo' })).toBeVisible(); await writer.close();
+    const image = await request.get(original.images[0].url); expect(image.status()).toBe(200); expect(await image.body()).toEqual(bytes);
+  } finally {release();}
+  const sync = page.getByTestId('sync-overview');
+  await sync.click(); await page.getByRole('button', { name: 'Sync now' }).click();
+  await expect(sync).toHaveAttribute('title', 'Sync needs attention');
+  expect((await readNotes(request)).map(n => n.id)).toEqual([original.id]);
+  expect(await readReplica(page)).toMatchObject({ notes: [{ title: 'Later with photo' }], outbox: [{ type: 'save' }] });
+  await page.unroute(photo); await page.route('**/api/notes/*', route => route.request().method() === 'PUT' ? route.fulfill({ status: 503 }) : route.continue());
+  await sync.click(); await page.getByRole('button', { name: 'Sync now' }).click();
+  await expect.poll(async () => (await readNotes(request)).length).toBe(0);
+  await expect(sync).toHaveAttribute('title', 'Sync needs attention');
+  await page.unroute('**/api/notes/*'); await page.reload();
+  await expect(page.getByRole('button', { name: 'Synced', exact: true })).toBeVisible();
+  const notes = await readNotes(request); expect(notes).toHaveLength(1);
+  const [fork] = notes; expect(fork.id).not.toBe(original.id); expect(fork).toMatchObject({ title: 'Later with photo (conflict copy)', body: '' });
+  expect(fork.images).toHaveLength(1); expect(await (await request.get(fork.images[0].url)).body()).toEqual(bytes);
+});
+
 test('a retired image draft recovers later text and available bytes on retry', async ({ page, context, request }) => {
   await page.goto('/'); await expect(page.getByRole('button', { name: 'Synced', exact: true })).toBeVisible();
   let arrive!: () => void, release!: () => void;

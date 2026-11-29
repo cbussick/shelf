@@ -369,7 +369,10 @@ async function acknowledgeDelete(database: IDBPDatabase<LocalDatabase>, id: stri
   const outbox = tx.objectStore('outbox');
   const latest = parseOptionalOperation(await outbox.get(id));
   if (latest?.mutationId === mutationId) {
-    if (matchedCreate) {await outbox.put(latest.retirementVersion === undefined ? { ...latest, expectedVersion: 1, expectedCreateId: latest.createId } : { ...latest, retirementVersion: 1, expectedCreateId: latest.createId });}
+    if (matchedCreate) {
+      const advance = latest.type === 'delete' ? { expectedVersion: 1 } : { retirementVersion: 1 };
+      await outbox.put({ ...latest, ...advance, expectedCreateId: latest.createId });
+    }
     else {await outbox.delete(id);}
   }
   await tx.objectStore('meta').delete('activePull');
@@ -424,14 +427,15 @@ export async function syncNotes(onProgress?: () => Promise<void>, onUploadChange
     let serverNote: Note | undefined;
     try {
       if (entry.error && (typeof navigator === 'undefined' || navigator.onLine)) { await recordSyncError(entry); await onProgress?.(); }
-      if (entry.type === 'delete' || entry.retirementVersion !== undefined) {
+      if (entry.type === 'delete' || entry.retirementVersion === 0) {
+        // DELETE(0) cannot remove a live note. Resolve the absent/create race
+        // before deciding whether there is a live source to protect.
         await api.deleteNote(entry.noteId, entry.retirementVersion ?? entry.expectedVersion, entry.expectedCreateId);
         if (entry.type === 'delete') {
           await acknowledgeDelete(await getDatabase(), entry.noteId, entry.mutationId);
           await onProgress?.(); continue;
         }
-        // Retirement succeeded. Publish the later save under a fresh ID below.
-      } else if (note) {
+      } else if (note && entry.retirementVersion === undefined) {
         const images = await uploadMedia(database, note.images), audio = await uploadMedia(database, note.audio);
         const files = images.uploads.map(({attachment, blob}) => new File([blob], attachment.alt || 'image', {type: attachment.mimeType}));
         const audioFiles = audio.uploads.map(({attachment, blob}) => new File([blob], attachment.name || 'recording', {type: attachment.mimeType}));
@@ -483,7 +487,7 @@ export async function syncNotes(onProgress?: () => Promise<void>, onUploadChange
         await removeBlobs(note);
         await onProgress?.();
         continue;
-      } else {
+      } else if (!note) {
         await acknowledgeDelete(await getDatabase(), entry.noteId, entry.mutationId);
         await onProgress?.(); continue;
       }
@@ -497,7 +501,7 @@ export async function syncNotes(onProgress?: () => Promise<void>, onUploadChange
       }
       const reply = errorResponseSchema.safeParse(error.body);
       serverNote = reply.success ? reply.data.note : undefined;
-      if (entry.type === 'delete' || entry.retirementVersion !== undefined) {
+      if (entry.type === 'delete' || entry.retirementVersion === 0) {
         const matched = (entry.retirementVersion ?? entry.expectedVersion) === 0 && entry.createId !== undefined && reply.success &&
           reply.data.createId === entry.createId && serverNote?.id === entry.noteId && serverNote.version === 1;
         if (matched || entry.type === 'delete') {
@@ -505,7 +509,6 @@ export async function syncNotes(onProgress?: () => Promise<void>, onUploadChange
           if (matched) {queuedIds.push(entry.noteId);} else {conflict = true;}
           continue;
         }
-        // A foreign edit won. Fork the newer local text, keep the server original.
       }
     }
     conflict = true;
@@ -516,7 +519,7 @@ export async function syncNotes(onProgress?: () => Promise<void>, onUploadChange
       const operation = parseOptionalOperation(await database.get('outbox', entry.noteId));
       const latest = parseOptionalNote(await database.get('notes', entry.noteId));
       if (operation?.type !== 'save' || !latest) {break;}
-      if (operation.retirementVersion !== undefined && entry.retirementVersion === undefined) {queuedIds.push(entry.noteId); break;}
+      if (operation.retirementVersion !== entry.retirementVersion) {queuedIds.push(entry.noteId); break;}
       let copy: Awaited<ReturnType<typeof cloneAsConflict>>;
       try { copy = await cloneAsConflict(latest); }
       catch (error) {
@@ -539,7 +542,13 @@ export async function syncNotes(onProgress?: () => Promise<void>, onUploadChange
       if (currentOperation?.mutationId !== operation.mutationId) {await transaction.done; continue;}
       await transaction.objectStore('meta').delete('activePull');
       for (const attachment of copy.blobs) {await transaction.objectStore('blobs').put(attachment.blob, attachment.blobId);}
-      await transaction.objectStore('outbox').delete(entry.noteId);
+      // Commit both debts together: only expose a dispatchable retirement
+      // once the replacement, its bytes and its upload are durable in IDB.
+      const retireLiveSource = operation.retirementVersion !== undefined && operation.retirementVersion > 0;
+      if (retireLiveSource) {
+        await transaction.objectStore('outbox').put({ noteId: entry.noteId, type: 'delete', expectedVersion: operation.retirementVersion,
+          createId: operation.createId, expectedCreateId: operation.expectedCreateId ?? operation.createId, mutationId: crypto.randomUUID() });
+      } else {await transaction.objectStore('outbox').delete(entry.noteId);}
       for (const audio of latest.audio) {if (!serverNote?.audio.some(attachment => attachment.id === audio.id)) {
         for (const key of audioBlobKeys(audio)) {await transaction.objectStore('blobs').delete(key);}
       }}
@@ -559,6 +568,7 @@ export async function syncNotes(onProgress?: () => Promise<void>, onUploadChange
         receipt = await receipt.continue();
       }
       await transaction.done;
+      if (retireLiveSource) {queuedIds.push(entry.noteId);}
       await removeBlobs(latest);
       conflictCopies[entry.noteId] = copy.note.id;
       missingAttachments.push(...copy.missingAttachments);
