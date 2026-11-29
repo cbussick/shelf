@@ -288,13 +288,16 @@ export function createApp(database: AppDatabase, environment: Environment, log: 
 
   app.delete('/api/notes/:id', (request, response) => {
     const { id } = noteIdParamsSchema.parse(request.params);
-    const { expectedVersion, retireId } = deleteNoteSchema.parse(request.body);
+    const { expectedVersion, retireId, expectedCreateId } = deleteNoteSchema.parse(request.body);
     const files = database.transaction(() => {
       const current = readNote(database, id);
-      if (current && current.version !== expectedVersion) {
-        const creation = expectedVersion === 0 && current.version === 1
-          ? database.prepare<[string], { create_id: string }>('SELECT create_id FROM note_creations WHERE note_id=?').get(id) : undefined;
-        throw new NoteConflictError(current, creation?.create_id);
+      // A legacy delete can free the UUID for another v1 between proof and
+      // retry. Check both preconditions before either retirement or deletion.
+      const proveFirstCreate = current?.version === 1 && expectedVersion === 0;
+      const creation = proveFirstCreate || expectedCreateId !== undefined
+        ? database.prepare<[string], { create_id: string }>('SELECT create_id FROM note_creations WHERE note_id=?').get(id) : undefined;
+      if ((current && current.version !== expectedVersion) || (expectedCreateId !== undefined && expectedCreateId !== creation?.create_id)) {
+        throw new NoteConflictError(current, proveFirstCreate ? creation?.create_id : undefined);
       }
       // Unlike a legacy delete-if-present, local-first deletion also cancels
       // creates for this UUID that have not reached SQLite yet.

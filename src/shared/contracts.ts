@@ -88,7 +88,7 @@ export const orderStampSchema = z.object({ device: z.uuid(), revision: z.number(
 export const reorderNotesSchema = z.object({ ids: z.array(z.uuid()).max(10_000).refine(ids => new Set(ids).size === ids.length), stamp: orderStampSchema.optional() });
 // Offline notes can be deleted before their first save reaches the server.
 // An absent row is a no-op unless retireId also cancels future creates.
-export const deleteNoteSchema = z.object({ expectedVersion: z.number().int().nonnegative(), retireId: z.boolean().optional() });
+export const deleteNoteSchema = z.object({ expectedVersion: z.number().int().nonnegative(), retireId: z.boolean().optional(), expectedCreateId: z.uuid().optional() });
 export const noteIdParamsSchema = z.object({ id: z.uuid() });
 
 export const passwordSchema = z.string().min(12, 'Use at least 12 characters.').max(256);

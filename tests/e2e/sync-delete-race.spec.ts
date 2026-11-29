@@ -72,7 +72,7 @@ test('a newer checkpoint before delete dispatch keeps both retirement and later 
   expect(notes[0].id).not.toBe(original);
 });
 
-for (const delivery of ['own create', 'remote edit before delete', 'remote edit before retry'] as const) {
+for (const delivery of ['own create', 'remote edit before delete', 'remote edit before retry', 'different creation at v1'] as const) {
   test(`cross-tab delete while first create reply is held: ${delivery}`, async ({ page, context, request }) => {
     await page.goto('/'); await expect(page.getByRole('button', { name: 'Synced', exact: true })).toBeVisible();
     let release!: () => void, arrive!: () => void;
@@ -94,10 +94,15 @@ for (const delivery of ['own create', 'remote edit before delete', 'remote edit 
         expect(reply.status()).toBe(200);
       };
       if (delivery === 'remote edit before delete') {await editRemotely();}
-      if (delivery === 'remote edit before retry') {
+      if (delivery === 'remote edit before retry' || delivery === 'different creation at v1') {
         let deletes = 0;
         await b.route(`**/api/notes/${first.id}`, async r => {
-          if (r.request().method() === 'DELETE' && ++deletes === 2) {await editRemotely();}
+          if (r.request().method() === 'DELETE' && ++deletes === 2) {
+            if (delivery === 'different creation at v1') {
+              expect((await request.delete(`/api/notes/${first.id}`, { data: { expectedVersion: 1 } })).status()).toBe(204);
+              expect((await request.put(`/api/notes/${first.id}`, { multipart: { payload: JSON.stringify({ ...first, createId: crypto.randomUUID(), expectedVersion: 0, title: 'Replacement', body: 'Independent v1', retainedImageIds: [] }) } })).status()).toBe(201);
+            } else {await editRemotely();}
+          }
           await r.fallback();
         });
       }
@@ -108,8 +113,15 @@ for (const delivery of ['own create', 'remote edit before delete', 'remote edit 
       await expect(b.getByRole('button', { name: 'Synced', exact: true })).toBeVisible(); await b.close();
     } finally {release();}
     await expect(page.getByRole('button', { name: 'Synced', exact: true })).toBeVisible();
-    expect((await readNotes(request)).map(n => [n.id,n.title])).toEqual(delivery === 'own create' ? [] : [[first.id,'Remote v2']]);
+    const notes = await readNotes(request);
+    expect(notes.map(n => [n.id,n.title])).toEqual(delivery === 'own create' ? [] : [[first.id, delivery === 'different creation at v1' ? 'Replacement' : 'Remote v2']]);
     await expect(page.locator('[data-note-id]')).toHaveCount(delivery === 'own create' ? 0 : 1);
+    if (delivery === 'different creation at v1') {
+      expect(notes[0]).toMatchObject({ version: 1, body: 'Independent v1' });
+      // A rejected retirement must not even have planted a tombstone.
+      expect((await request.delete(`/api/notes/${first.id}`, { data: { expectedVersion: 1 } })).status()).toBe(204);
+      expect((await request.put(`/api/notes/${first.id}`, { multipart: { payload: JSON.stringify({ ...first, expectedVersion: 0, retainedImageIds: [] }) } })).status()).toBe(201);
+    }
   });
 }
 
