@@ -74,7 +74,11 @@ async function getDatabase() {
 export async function localNotes(): Promise<Array<LocalNote>> {
   const database = await getDatabase();
   const notes = z.array(localNoteSchema).parse(await database.getAll('notes'));
-  return notes.sort((a, b) => a.position - b.position || b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id));
+  return notes.sort(boardOrder);
+}
+
+function boardOrder(a: LocalNote, b: LocalNote) {
+  return a.position - b.position || b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id);
 }
 
 export async function pendingLocalChanges(): Promise<number> {
@@ -297,21 +301,29 @@ export async function updateBoardField(id: string, field: { pinned: boolean } | 
   return Boolean(current);
 }
 
+type OrderMeta = Pick<IDBPObjectStore<LocalDatabase, ['meta'], 'meta', 'readwrite'>, 'get' | 'put'>;
+async function advanceOrderClock(meta: OrderMeta) {
+  const previous = orderStampSchema.optional().parse(await meta.get('orderClock'));
+  const stamp = orderStampSchema.parse({ device: previous?.device ?? crypto.randomUUID(), revision: (previous?.revision ?? 0) + 1 });
+  await meta.put(stamp, 'orderClock');
+  return stamp;
+}
+
 export async function reorderLocalNotes(ids: Array<string>): Promise<void> {
   const database = await getDatabase();
   const transaction = database.transaction(['notes', 'meta'], 'readwrite');
   const current = z.array(localNoteSchema).parse(await transaction.objectStore('notes').getAll());
   const byId = new Map(current.map(note => [note.id, note]));
   if (ids.length !== current.length || new Set(ids).size !== ids.length || ids.some(id => !byId.has(id))) {throw new Error('Invalid note order.');}
+  // JS validation errors do not automatically abort an IDB transaction.
+  // Validate the persisted clock before modifying any positions.
+  const meta = transaction.objectStore('meta');
+  const stamp = await advanceOrderClock(meta);
   for (const [position, id] of ids.entries()) {
     const note = byId.get(id);
     if (!note) { throw new Error('Invalid note order.'); }
     await transaction.objectStore('notes').put({ ...note, position });
   }
-  const meta = transaction.objectStore('meta');
-  const previous = orderStampSchema.optional().parse(await meta.get('orderClock'));
-  const stamp = { device: previous?.device ?? crypto.randomUUID(), revision: (previous?.revision ?? 0) + 1 };
-  await meta.put(stamp, 'orderClock');
   await meta.put({ token: crypto.randomUUID(), stamp }, 'pendingOrder');
   await transaction.done;
 }
@@ -507,9 +519,16 @@ export async function syncNotes(onProgress?: () => Promise<void>, onUploadChange
     }
   }
 
-  const orderSnapshot = database.transaction(['meta', 'notes']);
-  const order = pendingOrderSchema.parse(await orderSnapshot.objectStore('meta').get('pendingOrder'));
-  const ordered = order ? z.array(localNoteSchema).parse(await orderSnapshot.objectStore('notes').getAll()).sort((a,b) => a.position - b.position) : [];
+  const orderSnapshot = database.transaction(['meta', 'notes'], 'readwrite');
+  const meta = orderSnapshot.objectStore('meta');
+  const order = pendingOrderSchema.parse(await meta.get('pendingOrder'));
+  const ordered = order ? z.array(localNoteSchema).parse(await orderSnapshot.objectStore('notes').getAll()).sort(boardOrder) : [];
+  if (order && !order.stamp) {
+    // Old builds persisted only {token}. Assign its place in the same clock
+    // as future moves *before* exposing the request to the network.
+    order.stamp = await advanceOrderClock(meta);
+    await meta.put(order, 'pendingOrder');
+  }
   await orderSnapshot.done;
   if (order && connection !== 'unauthorized') {
     try {

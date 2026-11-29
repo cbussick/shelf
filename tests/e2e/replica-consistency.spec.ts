@@ -131,19 +131,57 @@ test('a content acknowledgement preserves a move made during upload', async ({ p
   await synced(page); expect((await readNotes(request)).map(n => n.title)).toEqual(['B', 'Edited A']);
 });
 
-test('overlapping uploads from two tabs finish with the later board intent', async ({ page, context, request }) => {
-  for (const title of ['C', 'B', 'A']) {await write(request, title);}
-  const b = await context.newPage(); await open(page); await open(b);
-  const wait = barrier();
-  await page.route('**/api/notes/order', async route => {await wait.hold(); await route.continue();}, { times: 1 });
-  try {
-    await card(page, 'A').press('ArrowDown'); await wait.arrived; // BAC, request not delivered yet.
-    const bFinished = b.waitForResponse(r => r.url().endsWith('/api/notes') && r.request().method() === 'GET');
-    await card(b, 'B').press('ArrowDown'); await bFinished; // ACB, B completed its upload opportunity.
-    await expect(b.locator('[data-note-id]').nth(1)).toHaveAccessibleName('Open note: C');
-  } finally { wait.release(); }
-  await pull(page); await synced(page);
-  expect((await readNotes(request)).map(n => n.title)).toEqual(['A', 'C', 'B']);
+for (const source of ['current move', 'post-upgrade legacy queue']) {
+  test(`overlapping uploads finish with the later board intent: ${source}`, async ({ page, context, request }) => {
+    const cId = await write(request, 'C'), bId = await write(request, 'B'), aId = await write(request, 'A');
+    const b = await context.newPage(); await open(page); await open(b);
+    const wait = barrier();
+    await page.route('**/api/notes/order', async route => {
+      expect(route.request().postDataJSON().ids).toEqual([bId, aId, cId]);
+      await wait.hold(); await route.continue();
+    }, { times: 1 });
+    try {
+      if (source === 'current move') {await card(page, 'A').press('ArrowDown');}
+      else {
+        // Both running tabs are upgraded. Only the durable offline queue is old.
+        await page.evaluate(() => new Promise<void>((resolve, reject) => {
+          const open = indexedDB.open('shelf'); open.onerror = () => reject(open.error);
+          open.onsuccess = () => {
+            const db = open.result, tx = db.transaction(['notes', 'meta'], 'readwrite');
+            const notes = tx.objectStore('notes'), rows = notes.getAll();
+            rows.onsuccess = () => {for (const row of rows.result) {notes.put({ ...row, position: ['B','A','C'].indexOf(row.title) });}};
+            tx.objectStore('meta').put({ token: crypto.randomUUID() }, 'pendingOrder');
+            tx.oncomplete = () => {db.close(); resolve();}; tx.onabort = () => {db.close(); reject(tx.error);};
+          };
+        }));
+        await pull(page);
+      }
+      await wait.arrived;
+      const accepted = b.waitForResponse(r => r.url().endsWith('/api/notes/order') && r.request().method() === 'PUT');
+      await card(b, 'B').press('ArrowDown');
+      const reply = await accepted; expect(reply.ok()).toBe(true);
+      expect(reply.request().postDataJSON().ids).toEqual([aId,cId,bId]);
+      await synced(b); expect((await readNotes(request)).map(n => n.title)).toEqual(['A','C','B']);
+    } finally {wait.release();}
+    await synced(page); expect((await readNotes(request)).map(n => n.title)).toEqual(['A','C','B']);
+  });
+}
+
+test('invalid order metadata cannot partially persist a rejected move', async ({ page, context, request }) => {
+  await write(request, 'B'); await write(request, 'A'); await open(page); await context.setOffline(true);
+  await page.evaluate(() => new Promise<void>((resolve, reject) => {
+    const open = indexedDB.open('shelf'); open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const db = open.result, tx = db.transaction('meta', 'readwrite');
+      tx.objectStore('meta').put({ revision: 'not a number' }, 'orderClock');
+      tx.oncomplete = () => {db.close(); resolve();}; tx.onabort = () => {db.close(); reject(tx.error);};
+    };
+  }));
+  const before = await readReplica(page);
+  await card(page, 'A').press('ArrowDown');
+  await expect(page.getByText('Could not reorder notes. Try again.', {exact: true})).toBeVisible();
+  expect(await readReplica(page)).toEqual(before);
+  await expect(page.locator('[data-note-id]').first()).toHaveAccessibleName('Open note: A');
 });
 
 for (const mutation of ['create', 'delete'] as const) {
