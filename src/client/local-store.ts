@@ -229,18 +229,12 @@ export async function saveLocalNote(value: {
   }
   const current = parseOptionalNote(await notes.get(id));
   const existingOperation = parseOptionalOperation(await outbox.get(id));
-  const baseNote = value.baseNote;
   // Routing carries attachment identities, not permission to overwrite the
   // destination. Compare the editor's last checkpoint in destination space.
-  const baseline = baseNote && redirect.path.reduce((base, step) => {
-    if (base.id !== step.from) {return base;} // It may already be on a later fork.
-    const mapped = <T extends { id: string }>(items: Array<T>) => items.flatMap(item => {
-      const target = step.value.attachments[item.id];
-      return target === null ? [] : [{ ...item, id: target ?? item.id }];
-    });
-    // A fork starts as a local v0. Never transfer the source's version to it.
-    return { ...base, id: step.value.id, version: 0, title: conflictTitle(base.title), images: mapped(base.images), audio: mapped(base.audio) };
-  }, baseNote);
+  let baseline = value.baseNote;
+  for (const step of redirect.path) {
+    if (baseline?.id === step.from) {baseline = forkBaseline(baseline, step.value);}
+  }
   const changedElsewhere = current && baseline && contentKey(current) !== contentKey(baseline);
   if (changedElsewhere && existingOperation && existingOperation.editorSession !== value.editorSession) {
     throw new Error('This note changed in another tab. Copy your latest changes before reopening it.');
@@ -783,6 +777,15 @@ function audioBlobKeys(audio: LocalAudio): Array<string> {
 function reconcileAttachments<T extends { id: string; blobId?: string }>(local: Array<T>, uploaded: Array<T>): Array<T> {
   const byId = new Map(uploaded.map(attachment => [attachment.id, attachment]));
   return local.map(attachment => attachment.blobId ? byId.get(attachment.id) ?? attachment : attachment);
+}
+
+function forkBaseline(base: LocalNote, target: EditorRedirect): LocalNote {
+  const mapped = <T extends { id: string }>(items: Array<T>) => items.flatMap(item => {
+    const id = target.attachments[item.id];
+    return id === null ? [] : [{ ...item, id: id ?? item.id }];
+  });
+  // A fork starts as a local v0. Never transfer the source's version to it.
+  return { ...base, id: target.id, version: 0, title: conflictTitle(base.title), images: mapped(base.images), audio: mapped(base.audio) };
 }
 
 function contentKey(note: LocalNote) {
