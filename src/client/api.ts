@@ -46,7 +46,7 @@ export const api = {
     for (const attachment of audio) {form.append('audio', attachment, attachment.name);}
     return request(`/api/notes/${input.id}`, noteResponseSchema, { method: 'PUT', body: form });
   },
-  deleteNote: (id: string, expectedVersion: number) => request(`/api/notes/${id}`, okResponseSchema, jsonRequest({ expectedVersion }, 'DELETE')),
+  deleteNote: (id: string, expectedVersion: number) => request(`/api/notes/${id}`, okResponseSchema, jsonRequest({ expectedVersion, retireId: true }, 'DELETE')),
 };
 
 function jsonRequest(body: unknown, method = 'POST'): RequestInit {

@@ -151,7 +151,9 @@ export function createApp(database: AppDatabase, environment: Environment, log: 
     if (input.id !== id) {return response.status(400).json({ error: 'Note ID does not match the URL.' });}
     if (input.retainedImageIds.length + files.length > 6) {return response.status(400).json({ error: 'Up to 6 images or videos per note.' });}
 
+    const retired = database.prepare('SELECT 1 FROM retired_note_ids WHERE id=?');
     const current = readNote(database, id);
+    if (!current && retired.get(id)) {throw new NoteConflictError(undefined);}
     const retainedAudioIds = input.retainedAudioIds ?? current?.audio.map(audio => audio.id) ?? [];
     if (!current && !input.checkpointed && !input.title && !input.body && input.retainedImageIds.length + files.length + retainedAudioIds.length + audioFiles.length === 0) {
       return response.status(400).json({ error: 'Add some text, an image, video or audio first.' });
@@ -244,7 +246,7 @@ export function createApp(database: AppDatabase, environment: Environment, log: 
       const removedFiles = database.transaction(() => {
         // File inspection yields to other requests. Recheck the version at commit.
         const latest = readNote(database, id);
-        if ((latest?.version ?? 0) !== input.expectedVersion) {throw new NoteConflictError(latest);}
+        if ((latest?.version ?? 0) !== input.expectedVersion || (!latest && retired.get(id))) {throw new NoteConflictError(latest);}
         if (prepared.some(image => database.prepare('SELECT id FROM images WHERE id=?').get(image.id))) {throw new ClientError('An uploaded image ID is already in use.');}
         if (preparedAudio.some(audio => database.prepare('SELECT id FROM audio WHERE id=?').get(audio.id))) {throw new ClientError('An uploaded audio ID is already in use.');}
         if (current) {
@@ -285,14 +287,20 @@ export function createApp(database: AppDatabase, environment: Environment, log: 
 
   app.delete('/api/notes/:id', (request, response) => {
     const { id } = noteIdParamsSchema.parse(request.params);
-    const { expectedVersion } = deleteNoteSchema.parse(request.body);
-    const current = readNote(database, id);
-    if (!current) {return response.status(204).end();}
-    if (current.version !== expectedVersion) {return response.status(409).json({ error: 'This note changed on another device.', note: current });}
-    const filenames = database.prepare<Array<unknown>, { filename: string }>('SELECT filename FROM images WHERE note_id=?').all(id);
-    const audioFilenames = database.prepare<Array<unknown>, { filename: string }>('SELECT filename FROM audio WHERE note_id=?').all(id);
-    database.prepare('DELETE FROM notes WHERE id=?').run(id);
-    void Promise.all([...filenames.map(file => join(imageDirectory, file.filename)), ...audioFilenames.map(file => join(audioDirectory, file.filename))].map(path => rm(path, { force: true })))
+    const { expectedVersion, retireId } = deleteNoteSchema.parse(request.body);
+    const files = database.transaction(() => {
+      const current = readNote(database, id);
+      if (current && current.version !== expectedVersion) {throw new NoteConflictError(current);}
+      // Unlike a legacy delete-if-present, local-first deletion also cancels
+      // creates for this UUID that have not reached SQLite yet.
+      if (retireId) {database.prepare('INSERT OR IGNORE INTO retired_note_ids(id) VALUES (?)').run(id);}
+      if (!current) {return [];}
+      const filenames = database.prepare<Array<unknown>, { filename: string }>('SELECT filename FROM images WHERE note_id=?').all(id);
+      const audioFilenames = database.prepare<Array<unknown>, { filename: string }>('SELECT filename FROM audio WHERE note_id=?').all(id);
+      database.prepare('DELETE FROM notes WHERE id=?').run(id);
+      return [...filenames.map(file => join(imageDirectory, file.filename)), ...audioFilenames.map(file => join(audioDirectory, file.filename))];
+    })();
+    void Promise.all(files.map(path => rm(path, { force: true })))
       .catch((error: unknown) => requestLogger(response).error({ error: safeError(error) }, 'Could not remove deleted attachment files.'));
     response.status(204).end();
   });
