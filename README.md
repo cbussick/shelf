@@ -216,7 +216,7 @@ One player appears on each note card; notes with several recordings offer a coun
 
 ## Sync behavior
 
-See the [state-machine checklist](docs/state-machines/README.md) for checked consistency properties, known races, and reproducible models and observations.
+See the [state-machine checklist](docs/state-machines/README.md) for the original inventory, [repair results and reproducible checks](docs/state-machines/CHECKS.md), and the limits of those checks.
 
 Conflict copies include the newest local edit and any available attachments. If another device has already deleted an attachment that was never downloaded here, its bytes cannot be recovered: Shelf reports this, preserves the remaining edit, and records the missing filename in the copy's body when there is room. This does not block other notes from syncing.
 
