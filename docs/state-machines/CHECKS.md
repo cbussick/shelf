@@ -1,4 +1,6 @@
-# Replica consistency: repair results
+# Replica consistency: repair results at `63b36b6`
+
+**Follow-up:** see [the six independent review repairs](REVIEW-REPAIRS.md) for the subsequent pull, sign-out, create/delete, queue migration, share fork and order atomicity results. Counts and protocol descriptions below are the earlier checkpoint.
 
 The [inventory](README.md) and [baseline](BASELINE.md) describe the original 26-machine audit. At `888d9dc` its eleven opt-in witnesses asserted failures. At `f4e4bbd` all eleven instead assert desired behavior and **all eleven failed** against that product build. Those tests now run in the ordinary suite. The existing Pin regressions remain. No production data is needed.
 

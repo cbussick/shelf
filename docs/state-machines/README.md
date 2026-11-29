@@ -1,6 +1,6 @@
 # Shelf state and consistency checklist
 
-**26/26 inventory entries examined and exercised; not 26 proofs.** The most serious failures are operations that decide what to overwrite or clear, yield control, then act on a different revision. A transaction around just the last write does not protect the decision. [Current repair results and replay commands](CHECKS.md): Pin, all eleven additional witnesses, and the same-device reversed-order delivery found in the fresh pass have positive regressions. The inventory below preserves the **historical audit** and its original references, not the current verdicts.
+**26/26 inventory entries examined and exercised; not 26 proofs.** The most serious failures are operations that decide what to overwrite or clear, yield control, then act on a different revision. A transaction around just the last write does not protect the decision. [Current repair results and replay commands](CHECKS.md): Pin, all eleven additional witnesses, and the same-device reversed-order delivery found in the fresh pass have positive regressions. [Independent review follow-up: six additional repair cases and current verification](REVIEW-REPAIRS.md). The inventory below preserves the **historical audit** and its original references, not the current verdicts.
 
 ## Reading and reproducing the checklist
 
