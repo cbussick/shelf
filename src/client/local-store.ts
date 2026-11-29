@@ -138,6 +138,7 @@ export async function clearLocalDataIfSynced(): Promise<boolean> {
   const transaction = database.transaction(['notes', 'outbox', 'blobs', 'meta'], 'readwrite');
   const [count, order] = await Promise.all([transaction.objectStore('outbox').count(), transaction.objectStore('meta').get('pendingOrder')]);
   if (count || order) {
+    await transaction.objectStore('meta').delete('activePull');
     await transaction.objectStore('meta').delete('initialized');
     await transaction.done;
     return false;
@@ -319,8 +320,10 @@ export async function deleteLocalNote(note: LocalNote, editorSession?: string): 
 }
 
 async function acknowledgeDelete(database: IDBPDatabase<LocalDatabase>, id: string, mutationId: string) {
-  const tx = database.transaction('outbox', 'readwrite');
-  if (parseOptionalOperation(await tx.store.get(id))?.mutationId === mutationId) {await tx.store.delete(id);}
+  const tx = database.transaction(['outbox', 'meta'], 'readwrite');
+  const outbox = tx.objectStore('outbox');
+  if (parseOptionalOperation(await outbox.get(id))?.mutationId === mutationId) {await outbox.delete(id);}
+  await tx.objectStore('meta').delete('activePull');
   await tx.done;
 }
 
@@ -384,7 +387,8 @@ export async function syncNotes(onProgress?: () => Promise<void>, onUploadChange
         database = await getDatabase();
         // Reconcile the server acknowledgement and any newer local edit in one transaction.
         // A save can arrive while the request is in flight; never overwrite it with the old response.
-        const transaction = database.transaction(['notes', 'outbox', 'blobs'], 'readwrite');
+        const transaction = database.transaction(['notes', 'outbox', 'blobs', 'meta'], 'readwrite');
+        await transaction.objectStore('meta').delete('activePull');
         const notes = transaction.objectStore('notes');
         const outbox = transaction.objectStore('outbox');
         const latestOperation = parseOptionalOperation(await outbox.get(entry.noteId));
@@ -398,7 +402,7 @@ export async function syncNotes(onProgress?: () => Promise<void>, onUploadChange
           }
         }
         if (latestOperation?.mutationId === entry.mutationId) {
-          await notes.put({ ...result.note, position: note.position });
+          await notes.put({ ...result.note, position: latestNote?.position ?? result.note.position });
           await outbox.delete(entry.noteId);
         } else if (latestOperation) {
           if (latestOperation.type === 'save') {
@@ -451,6 +455,7 @@ export async function syncNotes(onProgress?: () => Promise<void>, onUploadChange
           const transaction = database.transaction(['notes', 'outbox', 'blobs', 'meta'], 'readwrite');
           const currentOperation = parseOptionalOperation(await transaction.objectStore('outbox').get(entry.noteId));
           if (currentOperation?.mutationId !== operation.mutationId) { await transaction.done; continue; }
+          await transaction.objectStore('meta').delete('activePull');
           for (const attachment of copy.blobs) {await transaction.objectStore('blobs').put(attachment.blob, attachment.blobId);}
           await transaction.objectStore('outbox').delete(entry.noteId);
           for (const audio of latest.audio) {if (!serverNote?.audio.some(attachment => attachment.id === audio.id)) {
@@ -490,8 +495,11 @@ export async function syncNotes(onProgress?: () => Promise<void>, onUploadChange
       // Include newly created notes, but leave notes added on another device for the server to append.
       await api.reorderNotes((await localNotes()).map(note => note.id));
       database = await getDatabase();
-      const latest = pendingOrderSchema.parse(await database.get('meta', 'pendingOrder'));
-      if (latest?.token === order.token) {await database.delete('meta', 'pendingOrder');}
+      const tx = database.transaction('meta', 'readwrite');
+      const latest = pendingOrderSchema.parse(await tx.store.get('pendingOrder'));
+      if (latest?.token === order.token) {await tx.store.delete('pendingOrder');}
+      await tx.store.delete('activePull');
+      await tx.done;
     } catch (error) {
       if (!(error instanceof ApiError && [0, 401, 409].includes(error.status))) {throw error;}
       if (error.status === 0 || error.status === 401) {connection = error.status === 0 ? 'offline' : 'unauthorized';}
@@ -499,12 +507,17 @@ export async function syncNotes(onProgress?: () => Promise<void>, onUploadChange
   }
 
   if (connection !== 'unauthorized') {try {
+    // A missing row has no version to compare. Fence the entire list (including
+    // positions and absences) against later pulls, acknowledgements and sign-out.
+    const ticket = crypto.randomUUID();
+    await database.put('meta', ticket, 'activePull');
     const remote = await api.notes();
     database = await getDatabase();
     const remoteIds = new Set(remote.notes.map(note => note.id));
     // Read pending edits in the same transaction that merges remote notes.
     // Otherwise another tab can save between the check and the overwrite.
     const transaction = database.transaction(['notes', 'outbox', 'meta', 'blobs'], 'readwrite');
+    if (await transaction.objectStore('meta').get('activePull') === ticket) {
     const pendingOrder = await transaction.objectStore('meta').get('pendingOrder');
     const pending = new Set(z.array(outboxSchema).parse(await transaction.objectStore('outbox').getAll()).map(item => item.noteId));
     for (const note of remote.notes) {if (!pending.has(note.id)) {
@@ -521,6 +534,7 @@ export async function syncNotes(onProgress?: () => Promise<void>, onUploadChange
       }
     }
     await transaction.objectStore('meta').put(true, 'initialized');
+    }
     await transaction.done;
   } catch (error) {
     if (!(error instanceof ApiError && (error.status === 0 || error.status === 401))) {throw error;}
