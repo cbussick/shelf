@@ -1,16 +1,26 @@
 ----------------------------- MODULE FirstCreate -----------------------------
-\* A sent a v0 PUT. B sends DELETE(v0); SQLite serializes the actual commits.
-\* A subsequent editor can leave legitimate replacement save debt on this ID.
-CONSTANT RetireId
-VARIABLES server, retired, put, del, pending, later, copy
-vars == <<server,retired,put,del,pending,later,copy>>
-Init == /\ server = FALSE /\ retired = FALSE /\ put = "sent" /\ del = "sent" /\ pending = "delete" /\ later = FALSE /\ copy = FALSE
-Delete == /\ del = "sent" /\ del' = (IF server THEN "conflict" ELSE "removed")
-          /\ retired' = (~server /\ RetireId) /\ pending' = "none" /\ UNCHANGED <<server,put,later,copy>>
-Create == /\ put = "sent" /\ put' = (IF retired THEN "conflict" ELSE "created") /\ server' = ~retired
-          /\ UNCHANGED <<del,retired,pending,later,copy>>
-Edit == /\ del = "removed" /\ ~later /\ later' = TRUE /\ pending' = "save" /\ UNCHANGED <<server,retired,put,del,copy>>
-Recover == /\ pending = "save" /\ retired /\ copy' = TRUE /\ pending' = "none" /\ UNCHANGED <<server,retired,put,del,later>>
-Next == Delete \/ Create \/ Edit \/ Recover \/ UNCHANGED vars
-NoResurrection == /\ (del = "removed" => ~server) /\ (later => (pending = "save" \/ copy))
+\* One in-flight PUT(v0), one DELETE(v0), optional competing creation OR
+\* edit to v2 (including between a matching 409 and retry), one stale editor.
+CONSTANT Protocol
+VARIABLES server, retired, put, del, foreign, later, pending, copy
+vars == <<server,retired,put,del,foreign,later,pending,copy>>
+Init == /\ server = "absent" /\ retired = FALSE /\ put = "sent" /\ del = "sent"
+        /\ foreign = FALSE /\ later = FALSE /\ pending = FALSE /\ copy = FALSE
+Create == /\ put = "sent" /\ put' = "done"
+          /\ server' = (IF ~retired /\ server = "absent" THEN "own1" ELSE server)
+          /\ UNCHANGED <<del,retired,foreign,later,pending,copy>>
+Remote == /\ ~foreign /\ ~retired /\ del # "removed" /\ foreign' = TRUE
+          /\ server' = (IF server = "absent" THEN "other1" ELSE "v2") /\ UNCHANGED <<retired,put,del,later,pending,copy>>
+Delete == /\ del = "sent" /\ UNCHANGED <<server,put,foreign,later,pending,copy>>
+          /\ del' = (IF server = "absent" THEN "removed" ELSE IF server = "own1" /\ Protocol # "drop409" THEN "retry1" ELSE "cancelled")
+          /\ retired' = (server = "absent" /\ Protocol # "noRetire")
+Retry == /\ del = "retry1" /\ UNCHANGED <<put,foreign,later,pending,copy>>
+         /\ IF server = "own1" \/ Protocol = "force" THEN /\ server' = "absent" /\ retired' = TRUE /\ del' = "removed"
+            ELSE /\ del' = "cancelled" /\ UNCHANGED <<retired,server>>
+Edit == /\ del = "removed" /\ ~later /\ later' = TRUE /\ pending' = TRUE /\ UNCHANGED <<server,retired,put,del,foreign,copy>>
+Recover == /\ pending /\ retired /\ ~copy /\ copy' = TRUE /\ pending' = FALSE /\ UNCHANGED <<server,retired,put,del,foreign,later>>
+Next == Delete \/ Create \/ Remote \/ Retry \/ Edit \/ Recover \/ UNCHANGED vars
+NoResurrection == /\ (del = "removed" => server = "absent") /\ (later => pending \/ copy)
+KeepDeleteIntent == /\ (del \in {"cancelled","removed"} /\ ~foreign => server = "absent")
+                    /\ (foreign => server \in {"other1","v2"})
 =============================================================================
