@@ -231,6 +231,25 @@ async function openShare(page: Page, request: APIRequestContext) {
   return (await readNotes(request))[0];
 }
 
+test('an editor reloaded before share conflict publication keeps writing the same fork', async ({ page, context, request }) => {
+  const original = await openShare(page, request); await context.setOffline(true);
+  const originalImages = original.images.map(image => image.id);
+  await write(request, 'Remote', original.id, original.version, originalImages);
+  const title = page.getByRole('textbox', { name: 'Title' }); await title.fill('Offline edit');
+  await expect.poll(async () => (await readReplica(page)).outbox.length).toBe(1);
+  await page.reload(); await expect(title).toHaveValue('Offline edit');
+  await context.setOffline(false); await expect.poll(async () => (await readNotes(request)).length).toBe(2);
+  await expect(page.getByTestId('note-save-status')).toHaveText('Saved');
+  const fork = (await readNotes(request)).find(n => n.id !== original.id)!;
+  expect(fork.images).toHaveLength(1); expect(fork.images[0].id).not.toBe(originalImages[0]);
+  await change(page, 'Still editing the fork'); await synced(page);
+  const saved = await readNotes(request); expect(saved).toHaveLength(2);
+  expect(saved.find(n => n.id === original.id)).toMatchObject({ title: 'Remote', images: original.images });
+  const sameFork = saved.find(n => n.id === fork.id)!; expect(sameFork.title).toContain('Still editing the fork');
+  expect(sameFork.images).toEqual(fork.images);
+  expect(await (await request.get(sameFork.images[0].url)).body()).toEqual(await readFile('tests/fixtures/image.jpg'));
+});
+
 test('share reload after a conflict reopens the editable local fork', async ({ page, context, request }) => {
   const first = await openShare(page, request); await context.setOffline(true);
   await write(request, 'Remote', first.id, first.version, first.images.map(image => image.id));

@@ -115,10 +115,10 @@ export async function localSyncOverview(): Promise<LocalSyncOverview> {
 }
 
 type NoteSyncState = { note?: LocalNote; pending: boolean; mutationId?: string; error?: string };
-export async function noteSyncState(id: string, editorSession?: string): Promise<NoteSyncState> {
+export async function noteSyncState(id: string, editorSession?: string, shareId?: string): Promise<NoteSyncState> {
   const database = await getDatabase();
   const transaction = database.transaction(['notes', 'outbox', 'meta']);
-  ({ id } = await followRedirects(transaction.objectStore('meta'), id, editorSession));
+  ({ id } = await editorTarget(transaction.objectStore('meta'), id, editorSession, shareId));
   const [note, operation] = await Promise.all([
     transaction.objectStore('notes').get(id),
     transaction.objectStore('outbox').get(id),
@@ -187,7 +187,7 @@ export async function saveLocalNote(value: {
   const transaction = database.transaction(['notes', 'outbox', 'meta', 'blobs'], 'readwrite');
   const notes = transaction.objectStore('notes');
   const outbox = transaction.objectStore('outbox');
-  const redirect = await followRedirects(transaction.objectStore('meta'), id, value.editorSession);
+  const redirect = await editorTarget(transaction.objectStore('meta'), id, value.editorSession, value.shareId);
   id = redirect.id;
   if (redirect.deleted) {throw new Error('This editor’s note has been deleted.');}
   let retainedAudio = value.retainedAudio;
@@ -328,10 +328,10 @@ export async function reorderLocalNotes(ids: Array<string>): Promise<void> {
   await transaction.done;
 }
 
-export async function deleteLocalNote(note: LocalNote, editorSession?: string): Promise<void> {
+export async function deleteLocalNote(note: LocalNote, editorSession?: string, shareId?: string): Promise<void> {
   const database = await getDatabase();
   const transaction = database.transaction(['notes', 'outbox', 'blobs', 'meta'], 'readwrite');
-  const redirect = await followRedirects(transaction.objectStore('meta'), note.id, editorSession);
+  const redirect = await editorTarget(transaction.objectStore('meta'), note.id, editorSession, shareId);
   if (editorSession) {await transaction.objectStore('meta').put({ id: redirect.id, attachments: {}, deleted: true }, redirectKey(editorSession, redirect.id));}
   note = { ...note, id: redirect.id };
   const notes = transaction.objectStore('notes');
@@ -512,7 +512,10 @@ export async function syncNotes(onProgress?: () => Promise<void>, onUploadChange
           // created before upgrade), so visit only that namespace on a fork.
           let receipt = await meta.openCursor(IDBKeyRange.bound('share:', 'share:\uffff'));
           while (receipt) {
-            if (receipt.value === entry.noteId) {await receipt.update(copy.note.id);}
+            if (receipt.value === entry.noteId && typeof receipt.key === 'string') {
+              await meta.put({ id: copy.note.id, attachments: copy.attachmentIds }, redirectKey(receipt.key, entry.noteId));
+              await receipt.update(copy.note.id);
+            }
             receipt = await receipt.continue();
           }
           await transaction.done;
@@ -713,6 +716,19 @@ async function followRedirects(meta: MetaReader, id: string, session?: string) {
     id = value.id;
   }}
   return { id, path, deleted: path.some(target => target.value.deleted) };
+}
+
+// A reload creates a new editor session, not a new share destination. Follow
+// receipt-owned media mappings under the same transaction as the checkpoint.
+async function editorTarget(meta: MetaReader, id: string, session?: string, shareId?: string) {
+  const local = await followRedirects(meta, id, session);
+  if (!shareId || local.deleted) {return local;}
+  const owner = `share:${shareId}`;
+  const destination = z.uuid().optional().parse(await meta.get(owner));
+  if (!destination || destination === local.id) {return local;}
+  const shared = await followRedirects(meta, local.id, owner);
+  if (shared.id !== destination) {throw new Error('This share moved. Reopen it before saving.');}
+  return { ...shared, path: [...local.path, ...shared.path] };
 }
 
 function conflictTitle(title: string) {

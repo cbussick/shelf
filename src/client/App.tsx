@@ -70,6 +70,7 @@ function NotesApp({ offlineEntry, locked, onSessionExpired, onLogout }: { offlin
   const unsaved = useRef(false);
   const setUnsaved = useCallback((dirty: boolean) => { unsaved.current = dirty; }, []);
   const activeNoteId = useRef<string | undefined>(undefined);
+  const activeShareId = useRef<string | undefined>(undefined);
   const activeEditorSession = useRef<string | undefined>(undefined);
   const activeEditorKeyRef = useRef<string | undefined>(undefined);
   const [editorSync, setEditorSync] = useState<EditorSyncState>('waiting');
@@ -157,7 +158,7 @@ function NotesApp({ offlineEntry, locked, onSessionExpired, onLogout }: { offlin
     const id = activeNoteId.current;
     if (!id) {return;}
     try {
-      const state = await noteSyncState(id, activeEditorSession.current);
+      const state = await noteSyncState(id, activeEditorSession.current, activeShareId.current);
       if (request === editorStatusRequest.current && id === activeNoteId.current) {
         if (state.note) {activeNoteId.current = state.note.id;}
         setEditorMutation(state.mutationId);
@@ -171,8 +172,9 @@ function NotesApp({ offlineEntry, locked, onSessionExpired, onLogout }: { offlin
       }
     }
   }, []);
-  const resetEditorStatus = useCallback((id?: string) => {
+  const resetEditorStatus = useCallback((id?: string, shareId?: string) => {
     activeNoteId.current = id;
+    activeShareId.current = shareId;
     activeEditorSession.current = undefined;
     unsaved.current = false;
     setEditorSync('waiting');
@@ -184,7 +186,7 @@ function NotesApp({ offlineEntry, locked, onSessionExpired, onLogout }: { offlin
     if (logoutInProgress.current) {return;}
     const entry = editorEntry(value, crypto.randomUUID());
     activeEditorKeyRef.current = entry.key;
-    resetEditorStatus(value.note?.id);
+    resetEditorStatus(value.note?.id, value.shareId);
     setLifecycle(current => editorTransition(current, { type: 'open', entry }));
   }, [resetEditorStatus]);
   const openNote = useCallback((note: LocalNote) => { openEditor({ note }); }, [openEditor]);
@@ -338,7 +340,7 @@ function NotesApp({ offlineEntry, locked, onSessionExpired, onLogout }: { offlin
     return saved;
   };
   const remove = async (note: LocalNote, editorSession?: string) => {
-    await persist(() => deleteLocalNote(note, editorSession));
+    await persist(() => deleteLocalNote(note, editorSession, editorSession ? editor?.shareId : undefined));
     const ownsEditor = activeNoteId.current === note.id || (editorSession && activeEditorSession.current === editorSession);
     const key = ownsEditor ? activeEditorKeyRef.current : undefined;
     if (key) {activeEditorKeyRef.current = undefined; resetEditorStatus();}
