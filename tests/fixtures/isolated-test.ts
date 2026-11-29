@@ -1,10 +1,10 @@
 import { test as base, expect, request } from '@playwright/test';
 import type { APIRequestContext } from '@playwright/test';
 import { spawn } from 'node:child_process';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { cp, mkdtemp, rm } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { once } from 'node:events';
 import { noteListResponseSchema } from '../../src/shared/contracts';
 
@@ -40,15 +40,18 @@ async function unusedPort(): Promise<number> {
 
 // Each test gets its own server, database, image directory and authenticated session.
 // A fresh browser context is already provided by Playwright for each test.
-export const test = base.extend<{ isolatedServer: { url: string; storageState: StorageState } }>({
+export const test = base.extend<{ isolatedServer: { url: string; workerPath: string; storageState: StorageState } }>({
   // Playwright requires an object destructuring pattern to discover fixture dependencies.
   // oxlint-disable-next-line eslint/no-empty-pattern
   isolatedServer: async ({}, provide) => {
     const dataDir = await mkdtemp(join(tmpdir(), 'shelf-e2e-'));
     const port = await unusedPort();
     const url = `http://127.0.0.1:${port}`;
-    const server = spawn(process.execPath, ['dist/server/server/index.js'], {
-      cwd: process.cwd(),
+    // Worker update tests change their served script, never another test's build.
+    const clientDir = join(dataDir, 'dist/client');
+    await cp('dist/client', clientDir, { recursive: true });
+    const server = spawn(process.execPath, [resolve('dist/server/server/index.js')], {
+      cwd: dataDir,
       env: { ...process.env, PORT: String(port), DATA_DIR: dataDir, NODE_ENV: 'test' },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -73,7 +76,7 @@ export const test = base.extend<{ isolatedServer: { url: string; storageState: S
         if (!notes.ok() || noteListResponseSchema.parse(await notes.json()).notes.length !== 0) {
           throw new Error('Test server must start with an empty notes database');
         }
-        await provide({ url, storageState: await context.storageState() });
+        await provide({ url, workerPath: join(clientDir, 'sw.js'), storageState: await context.storageState() });
       } finally {
         await context.dispose();
       }

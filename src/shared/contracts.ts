@@ -64,6 +64,8 @@ export const noteWriteSchema = z.object({
   color: noteColorSchema,
   pinned: z.boolean(),
   expectedVersion: z.number().int().nonnegative(),
+  // A durable local note may be cleared before it ever reaches the server.
+  checkpointed: z.boolean().optional(),
   retainedImageIds: z.array(z.uuid()).max(6).refine(ids => new Set(ids).size === ids.length),
   newImageIds: z.array(z.uuid()).max(6).refine(ids => new Set(ids).size === ids.length).optional(),
   // Omitted by older clients: keep existing orientations unchanged.

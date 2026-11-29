@@ -52,8 +52,9 @@ function UpdateNotice() {
       // Workers installed by older releases did not handle SKIP_WAITING. Fall back to
       // unregistering only if the new worker is still waiting after the request.
       setTimeout(() => {
-        if (navigator.serviceWorker.controller !== controller || !navigator.onLine) {return;}
+        if (navigator.serviceWorker.controller !== controller || !navigator.onLine) {setApplying(false); return;}
         void navigator.serviceWorker.getRegistration().then(async registration => {
+          if (!navigator.onLine) {setApplying(false); return;}
           if (registration?.waiting) {await registration.unregister();}
           location.reload();
         }).catch(() => setApplying(false));

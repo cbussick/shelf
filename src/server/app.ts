@@ -142,7 +142,7 @@ export function createApp(database: AppDatabase, environment: Environment, log: 
 
     const current = readNote(database, id);
     const retainedAudioIds = input.retainedAudioIds ?? current?.audio.map(audio => audio.id) ?? [];
-    if (!current && !input.title && !input.body && input.retainedImageIds.length + files.length + retainedAudioIds.length + audioFiles.length === 0) {
+    if (!current && !input.checkpointed && !input.title && !input.body && input.retainedImageIds.length + files.length + retainedAudioIds.length + audioFiles.length === 0) {
       return response.status(400).json({ error: 'Add some text, an image, video or audio first.' });
     }
     if ((current?.version ?? 0) !== input.expectedVersion) {

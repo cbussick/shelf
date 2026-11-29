@@ -1,12 +1,11 @@
 import { readFile, writeFile } from 'node:fs/promises';
 import { test, expect } from '../fixtures/isolated-test';
 
-// Like the repo update test, vary ONLY the generated worker in this disposable
-// build. Run serially, not concurrently with another suite using the build.
-test('ignoring activation then going offline during fallback allows an explicit retry after reconnect', async ({ page, context }) => {
+// Vary only this test server's private copy of the generated worker.
+test('ignoring activation then going offline during fallback allows an explicit retry after reconnect', async ({ page, context, isolatedServer }) => {
   await page.goto('/'); await page.evaluate(() => navigator.serviceWorker.ready); await page.reload();
   await page.waitForFunction(() => Boolean(navigator.serviceWorker.controller));
-  const path = 'dist/client/sw.js', original = await readFile(path, 'utf8');
+  const path = isolatedServer.workerPath, original = await readFile(path, 'utf8');
   try {
     // Emulate the specific historical compatibility case handled in main.tsx:
     // the waiting worker does not implement SKIP_WAITING. Keep everything else.

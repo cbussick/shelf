@@ -148,8 +148,18 @@ export async function clearLocalDataIfSynced(): Promise<boolean> {
   return true;
 }
 
+// A receipt and its first checkpoint commit together. A consumed but deleted
+// note is distinct from an unconsumed share; reloading must not resurrect it.
+export async function importedShare(shareId: string) {
+  const tx = (await getDatabase()).transaction(['notes', 'meta']);
+  const id = z.uuid().optional().parse(await tx.objectStore('meta').get(`share:${shareId}`));
+  const note = id ? parseOptionalNote(await tx.objectStore('notes').get(id)) : undefined;
+  await tx.done;
+  return { consumed: Boolean(id), note };
+}
+
 export async function saveLocalNote(value: {
-  id?: string; editorSession?: string; baseNote?: LocalNote; title: string; body: string; color: NoteColor; pinned: boolean;
+  shareId?: string; id?: string; editorSession?: string; baseNote?: LocalNote; title: string; body: string; color: NoteColor; pinned: boolean;
   retainedImages: Array<LocalImage>; newImages: Array<File>; newImageIds?: Array<string>; newImageRotations?: Array<ImageRotation>; version?: number; createdAt?: string;
   retainedAudio?: Array<LocalAudio>; newAudio?: Array<File>; newAudioIds?: Array<string>;
 }): Promise<LocalNote> {
@@ -210,6 +220,9 @@ export async function saveLocalNote(value: {
     }
     await transaction.objectStore('meta').put(target, key);
   }
+  if (value.shareId && !value.baseNote && await transaction.objectStore('meta').get(`share:${value.shareId}`)) {
+    throw new Error('This share was already opened. Reload to open the saved note.');
+  }
   const current = parseOptionalNote(await notes.get(id));
   const existingOperation = parseOptionalOperation(await outbox.get(id));
   const baseNote = value.baseNote;
@@ -259,6 +272,7 @@ export async function saveLocalNote(value: {
   }}
   for (const image of current?.images ?? []) {if (image.blobId && !reconciledImages.some(item => item.id === image.id)) {await transaction.objectStore('blobs').delete(image.blobId);}}
   await notes.put(note);
+  if (value.shareId) {await transaction.objectStore('meta').put(id, `share:${value.shareId}`);}
   await outbox.put({ noteId: id, type: 'save', expectedVersion, mutationId: crypto.randomUUID(), editorSession: value.editorSession });
   await transaction.objectStore('meta').put(true, 'initialized');
   await transaction.done;
@@ -377,7 +391,7 @@ export async function syncNotes(onProgress?: () => Promise<void>, onUploadChange
         onUploadChange?.(entry.mutationId);
         const result = await api.saveNote({
           id: note.id, title: note.title, body: note.body, color: note.color, pinned: note.pinned,
-          expectedVersion: entry.expectedVersion,
+          expectedVersion: entry.expectedVersion, checkpointed: true,
           retainedImageIds,
           newImageIds: localImages.map(image => image.id),
           imageRotations: note.images.map(image => ({ id: image.id, rotation: image.rotation })),

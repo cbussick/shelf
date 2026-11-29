@@ -1114,7 +1114,7 @@ test('GET share-target bypasses cached navigation for older installed versions',
   await expect(page.getByRole('heading', { name: 'Your notes' })).toBeVisible();
 });
 
-test('offers a persistent update toast with refresh and later actions across sign-out', async ({ page, context }) => {
+test('offers a persistent update toast with refresh and later actions across sign-out', async ({ page, context, isolatedServer }) => {
   test.setTimeout(60_000);
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto('/');
@@ -1122,7 +1122,7 @@ test('offers a persistent update toast with refresh and later actions across sig
   await page.evaluate(() => navigator.serviceWorker.ready);
   await page.reload();
   await page.waitForFunction(() => !!navigator.serviceWorker.controller);
-  const workerPath = 'dist/client/sw.js';
+  const { workerPath } = isolatedServer;
   const original = await readFile(workerPath, 'utf8');
   try {
     await writeFile(workerPath, `${original}\n// test update ${Date.now()}\n`);

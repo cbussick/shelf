@@ -7,7 +7,7 @@ export type EditorLifecycle = Readonly<{ active?: EditorEntry; parked?: ParkedEd
 type EditorEvent =
   | { type: 'open'; entry: EditorEntry }
   | { type: 'close'; key: string; retainReady: boolean }
-  | { type: 'deleted'; id: string }
+  | { type: 'deleted'; id: string; key?: string }
   | { type: 'saved'; key: string; id: string }
   | { type: 'warm'; note: LocalNote }
   | { type: 'notes'; notes: ReadonlyArray<LocalNote> };
@@ -34,7 +34,7 @@ export function editorTransition(state: EditorLifecycle, event: EditorEvent): Ed
       const retain = event.retainReady && note && !note.images.length && !note.audio.length;
       return { ...state, active: undefined, parked: retain ? { key: event.key, value: { note }, read: true } : undefined };
     }
-    case 'deleted': return { ...state, active: undefined, parked: state.parked?.value.note.id === event.id ? undefined : state.parked };
+    case 'deleted': return { ...state, active: state.active?.key === event.key ? undefined : state.active, parked: state.parked?.value.note.id === event.id ? undefined : state.parked };
     case 'saved': return state.active?.key === event.key && state.preferred !== event.id ? { ...state, preferred: event.id } : state;
     case 'notes': {
       const parked = state.parked;

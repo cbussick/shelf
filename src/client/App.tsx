@@ -24,7 +24,7 @@ import { clearPreparedDocuments } from './prepared-documents';
 import { NoteContextMenu } from './components/NoteContextMenu';
 import type { MenuTarget } from './components/NoteContextMenu';
 import { clearShares, discardShare, getShare } from './incoming-share';
-import { clearLocalDataIfSynced, deleteLocalNote, hasLocalData, localNotes, localSyncOverview, noteSyncState, pendingLocalChanges, reorderLocalNotes, saveLocalNote, updateBoardField, syncNotes } from './local-store';
+import { clearLocalDataIfSynced, deleteLocalNote, hasLocalData, importedShare, localNotes, localSyncOverview, noteSyncState, pendingLocalChanges, reorderLocalNotes, saveLocalNote, updateBoardField, syncNotes } from './local-store';
 import type { LocalNote, PendingNoteSync } from './local-store';
 
 type SyncState = 'connecting' | 'syncing' | 'synced' | 'local' | 'offline' | 'error';
@@ -254,11 +254,11 @@ function NotesApp({ offlineEntry, locked, onSessionExpired, onLogout }: { offlin
     }
     if (!id) {return;}
     let active = true;
-    void getShare(id).then(files => {
+    void Promise.all([getShare(id), importedShare(id)]).then(([files, receipt]) => {
       if (!active) {return;}
-      if (files?.length) {openEditor({ files, shareId: id });}
-      else {notify('The shared image is no longer available. Please share it again.');}
-      if (!files?.length) {history.replaceState(null, '', '/');}
+      if (files?.length && receipt.note) {openEditor({ note: receipt.note, shareId: id });}
+      else if (files?.length && !receipt.consumed) {openEditor({ files, shareId: id });}
+      else {notify('The shared image is no longer available. Please share it again.'); history.replaceState(null, '', '/');}
     }).catch(() => {
       if (active) {notify('Could not open the shared image. Please share it again.');}
     });
@@ -319,7 +319,7 @@ function NotesApp({ offlineEntry, locked, onSessionExpired, onLogout }: { offlin
 
   const save = async (value: EditorValue) => {
     const ownerKey = value.editorSession ? lifecycle.active?.key : undefined;
-    const saved = await persist(() => saveLocalNote(value));
+    const saved = await persist(() => saveLocalNote({ ...value, shareId: editor?.shareId }));
     if (ownerKey && ownerKey === activeEditorKeyRef.current) {
       setLifecycle(current => editorTransition(current, { type: 'saved', key: ownerKey, id: saved.id }));
       activeNoteId.current = saved.id;
@@ -336,9 +336,10 @@ function NotesApp({ offlineEntry, locked, onSessionExpired, onLogout }: { offlin
   };
   const remove = async (note: LocalNote, editorSession?: string) => {
     await persist(() => deleteLocalNote(note, editorSession));
-    activeEditorKeyRef.current = undefined;
-    resetEditorStatus();
-    setLifecycle(current => editorTransition(current, { type: 'deleted', id: note.id }));
+    const ownsEditor = activeNoteId.current === note.id || (editorSession && activeEditorSession.current === editorSession);
+    const key = ownsEditor ? activeEditorKeyRef.current : undefined;
+    if (key) {activeEditorKeyRef.current = undefined; resetEditorStatus();}
+    setLifecycle(current => editorTransition(current, { type: 'deleted', id: note.id, key }));
     setNotes(await localNotes());
     notify('Note permanently deleted'); void synchronize();
   };
