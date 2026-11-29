@@ -32,6 +32,11 @@ async function pull(p: Page) {
 
 test('sign-out stops admitting edits before the network round trip', async ({ page, request }) => {
   await write(request, 'Original'); await open(page);
+  // Failure before server logout must release the same admission guard.
+  await page.route('**/api/auth/logout', route => route.abort(), { times: 1 });
+  await page.getByRole('button', { name: 'Sign out' }).click();
+  await expect(page.getByText('Could not sign out. Try again.', { exact: true })).toBeVisible();
+  await card(page, 'Original').click(); await close(page);
   const box = await card(page, 'Original').boundingBox(); expect(box).not.toBeNull();
   const wait = barrier();
   await page.route('**/api/auth/logout', async route => {
