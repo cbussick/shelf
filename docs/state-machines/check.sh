@@ -38,3 +38,4 @@ check EditorOwner late-delete 12 KeepB 'CheckOwner = FALSE'
 check Lock lock 0 PreserveLock 'CachedUnlock = FALSE'
 check Lock cached-unlock 12 PreserveLock 'CachedUnlock = TRUE'
 check ShareReload replay 12 OneShareOneNote
+check UpdateFallback update-fallback 12 CanRecover

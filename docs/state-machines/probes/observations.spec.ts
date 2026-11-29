@@ -1,5 +1,6 @@
 import type { APIRequestContext, Page } from '@playwright/test';
 import { readFile } from 'node:fs/promises';
+import { readReplica } from './replica';
 import { test, expect } from '../../../tests/fixtures/isolated-test';
 import { readNotes } from '../../../tests/fixtures/note-responses';
 
@@ -40,7 +41,9 @@ test('sign-out can clear a checkpoint made after the empty queue check', async (
     await page.getByRole('button', { name: 'Sign out' }).click(); await wait.arrived;
     await context.setOffline(true);
     await b.getByRole('button', { name: 'New note' }).click(); await change(b, 'Not uploaded');
-    await expect(card(b, 'Not uploaded')).toBeVisible(); await b.close();
+    await expect(card(b, 'Not uploaded')).toBeVisible();
+    expect(await readReplica(b)).toMatchObject({ notes: [{ title: 'Not uploaded' }], outbox: [{ type: 'save' }] });
+    await b.close();
   } finally { wait.release(); }
   await expect(page.getByRole('heading', { name: 'Shelf is offline' })).toBeVisible();
   await context.setOffline(false); await page.reload();
@@ -55,9 +58,12 @@ test('an older pull overwrites a newer acknowledged local note but not the serve
   await page.route('**/api/notes', async route => { const response = await route.fetch(); await wait.hold(); await route.fulfill({ response }); }, { times: 1 });
   try {
     await pull(page); await wait.arrived;
-    await card(b, 'Old').click(); await change(b, 'New'); await synced(b); await b.close();
+    await card(b, 'Old').click(); await change(b, 'New'); await synced(b);
+    expect(await readReplica(b)).toMatchObject({ notes: [{ title: 'New', version: 2 }], outbox: [] }); await b.close();
   } finally { wait.release(); }
-  await synced(page); await card(page, 'Old').click();
+  await synced(page);
+  expect(await readReplica(page)).toMatchObject({ notes: [{ title: 'Old', version: 1 }], outbox: [] });
+  await card(page, 'Old').click();
   await expect(page.getByRole('textbox', { name: 'Title' })).toHaveValue('Old');
   expect((await readNotes(request)).map(n => n.title)).toEqual(['New']);
 });
@@ -71,7 +77,8 @@ test('delete conflict drops a subsequent checkpoint from a second editor', async
   try {
     await card(page, 'Initial').click({ button: 'right' }); await page.getByRole('menuitem', { name: 'Delete', exact: true }).click();
     await page.getByRole('button', { name: 'Delete note', exact: true }).click(); await wait.arrived; expect(status).toBe(409);
-    await change(b, 'Newest'); await expect(card(b, 'Newest')).toBeVisible(); await b.close();
+    await change(b, 'Newest'); await expect(card(b, 'Newest')).toBeVisible();
+    expect(await readReplica(b)).toMatchObject({ notes: [{ title: 'Newest' }], outbox: [{ type: 'save' }] }); await b.close();
   } finally { wait.release(); }
   await synced(page); await expect(card(page, 'Remote')).toBeVisible(); await expect(card(page, 'Newest')).toHaveCount(0);
   expect((await readNotes(request)).map(n => n.title)).toEqual(['Remote']);
@@ -84,7 +91,8 @@ test('an acknowledged content save restores its send-time order', async ({ page,
   try {
     await card(page, 'A').click(); await change(page, 'Edited A'); await wait.arrived;
     await card(page, 'Edited A').press('ArrowDown'); await expect(page.locator('[data-note-id]').first()).toHaveAccessibleName('Open note: B');
-    await expect(page.getByTestId('sync-overview')).not.toHaveAttribute('title', 'Saving…');
+    await expect.poll(async () => (await readReplica(page)).order?.token).toBeTruthy();
+    expect((await readReplica(page)).notes.sort((a,b) => a.position - b.position).map(n => n.title)).toEqual(['B','Edited A']);
   } finally { wait.release(); }
   await synced(page); expect((await readNotes(request)).map(n => n.title)).toEqual(['Edited A', 'B']);
 });

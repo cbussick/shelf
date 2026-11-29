@@ -216,6 +216,8 @@ One player appears on each note card; notes with several recordings offer a coun
 
 ## Sync behavior
 
+See the [state-machine checklist](docs/state-machines/README.md) for checked consistency properties, known races, and reproducible models and observations.
+
 Conflict copies include the newest local edit and any available attachments. If another device has already deleted an attachment that was never downloaded here, its bytes cannot be recovered: Shelf reports this, preserves the remaining edit, and records the missing filename in the copy's body when there is room. This does not block other notes from syncing.
 
 Drag a note by its top-left handle to reorder it within Pinned or Other notes. The handle also supports arrow keys. Order is saved locally first and synced across devices; moving a note does not change its edit date. Newly created notes appear first. When searching, only visible notes can be used as drop targets.

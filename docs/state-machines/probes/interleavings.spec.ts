@@ -1,6 +1,7 @@
 import type { APIRequestContext, Page } from '@playwright/test';
 import { test, expect } from '../../../tests/fixtures/isolated-test';
 import { readNotes } from '../../../tests/fixtures/note-responses';
+import { readReplica } from './replica';
 
 // Force a scheduling gap without inventing data. A's real readonly IDB request
 // has a result; delay just the delivery of its success notification to idb.
@@ -49,6 +50,7 @@ async function editAndClose(page: Page) {
   await page.getByRole('textbox', { name: 'Title' }).fill('New');
   await page.getByRole('button', { name: 'Close note', exact: true }).click();
   await expect(card(page, 'New')).toBeVisible(); await expect(page.getByTestId('sync-overview')).toHaveText('1 not synced');
+  expect(await readReplica(page)).toMatchObject({ notes: [{ title: 'New' }], outbox: [{ type: 'save' }] });
 }
 async function deleteFromBoard(p: Page, title: string) {
   await card(p, title).click({ button: 'right' }); await p.getByRole('menuitem', { name: 'Delete', exact: true }).click();
@@ -66,7 +68,7 @@ test('delete 204 read-then-clear can drop a newer save', async ({ page, context,
   }, { times: 1 });
   try { await deleteFromBoard(page, 'Old'); await paused(page); await editAndClose(b); } finally { await resume(page); }
   await synced(page); await expect(page.locator('[data-note-id]')).toHaveCount(0);
-  expect(await readNotes(request)).toEqual([]);
+  expect(await readReplica(page)).toMatchObject({ notes: [], outbox: [] }); expect(await readNotes(request)).toEqual([]);
 });
 
 test('order acknowledgement can delete the next reorder token', async ({ page, context, request }) => {
@@ -78,11 +80,14 @@ test('order acknowledgement can delete the next reorder token', async ({ page, c
   }, { times: 1 });
   try {
     await card(page, 'A').press('ArrowDown'); await paused(page); // server BAC
+    const oldToken = (await readReplica(b)).order?.token; expect(oldToken).toBeTruthy();
     await card(b, 'B').press('ArrowDown'); // B's still-rendered ABC -> ACB
     await expect(b.locator('[data-note-id]').nth(1)).toHaveAccessibleName('Open note: C');
     await expect(b.getByTestId('sync-overview')).toHaveAttribute('title', 'Saved on device');
+    const newer = await readReplica(b); expect(newer.order?.token).toBeTruthy(); expect(newer.order?.token).not.toBe(oldToken);
+    expect(newer.notes.sort((a,z) => a.position - z.position).map(n => n.title)).toEqual(['A','C','B']);
   } finally { await resume(page); }
-  await synced(page); expect((await readNotes(request)).map(n => n.title)).toEqual(['B','A','C']);
+  await synced(page); expect((await readReplica(page)).order).toBeUndefined(); expect((await readNotes(request)).map(n => n.title)).toEqual(['B','A','C']);
   await expect(page.locator('[data-note-id]').first()).toHaveAccessibleName('Open note: B');
 });
 
