@@ -1,5 +1,7 @@
 # Shelf state and consistency checklist
 
+[Current behavior: deletes, later edits and handling unclear server replies](DELETE-AND-LATER-EDITS.md). Both formerly deferred delete cases now have regression tests.
+
 **26/26 inventory entries examined and exercised; not 26 proofs.** The most serious failures are operations that decide what to overwrite or clear, yield control, then act on a different revision. A transaction around just the last write does not protect the decision. [Current repair results and replay commands](CHECKS.md): Pin, all eleven additional witnesses, and the same-device reversed-order delivery found in the fresh pass have positive regressions. [Independent review: six repairs](REVIEW-REPAIRS.md). [Re-review: four recovery and atomicity repairs](REREVIEW-REPAIRS.md). [Three repairs after `e95c925`: stale fork writes, delete lineage and media recovery, with two deferred follow-ups](THREE-REPAIRS.md). The inventory below preserves the **historical audit** and its original references, not the current verdicts.
 
 ## Reading and reproducing the checklist
