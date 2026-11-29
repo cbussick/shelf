@@ -1,7 +1,7 @@
 import type { APIRequestContext, Page } from '@playwright/test';
-import { test, expect } from '../../../tests/fixtures/isolated-test';
-import { readNotes } from '../../../tests/fixtures/note-responses';
-import { readReplica } from './replica';
+import { test, expect } from '../fixtures/isolated-test';
+import { readNotes } from '../fixtures/note-responses';
+import { readReplica } from '../fixtures/replica';
 
 // Force a scheduling gap without inventing data. A's real readonly IDB request
 // has a result; delay just the delivery of its success notification to idb.
@@ -20,8 +20,18 @@ async function pauseRead(page: Page, store: string, key?: string) {
       const get = IDBObjectStore.prototype.get;
       IDBObjectStore.prototype.get = function (id) {
         const r = get.call(this, id);
-        if (this.name === store && id === key && this.transaction.objectStoreNames.length === 1 && this.transaction.mode === 'readonly') {
-          IDBObjectStore.prototype.get = get; pause(r);
+        if (this.name === store && id === key && this.transaction.objectStoreNames.contains(store)) {
+          IDBObjectStore.prototype.get = get;
+          if (this.transaction.mode === 'readonly') { pause(r); }
+          else {
+            // Atomic protocol: B can commit *after* the transaction, but before
+            // its completion is delivered to A. Never split a real transaction.
+            const tx = this.transaction;
+            tx.addEventListener('complete', event => {
+              event.stopImmediatePropagation();
+              window.releaseAuditRead = () => { delete window.releaseAuditRead; tx.dispatchEvent(new Event('complete')); };
+            }, { capture: true, once: true });
+          }
         }
         return r;
       };
@@ -59,7 +69,7 @@ async function deleteFromBoard(p: Page, title: string) {
 
 test.use({ serviceWorkers: 'block' });
 
-test('delete 204 read-then-clear can drop a newer save', async ({ page, context, request }) => {
+test('delete 204 completion preserves a later save from another editor', async ({ page, context, request }) => {
   const id = await seed(request, 'Old'); const b = await context.newPage(); await ready(page, b);
   await card(b, 'Old').click(); await b.route(/\/api\/notes/, route => route.abort());
   await page.route(`**/api/notes/${id}`, async route => {
@@ -67,11 +77,12 @@ test('delete 204 read-then-clear can drop a newer save', async ({ page, context,
     await pauseRead(page, 'outbox', id); await route.fulfill({ response });
   }, { times: 1 });
   try { await deleteFromBoard(page, 'Old'); await paused(page); await editAndClose(b); } finally { await resume(page); }
-  await synced(page); await expect(page.locator('[data-note-id]')).toHaveCount(0);
-  expect(await readReplica(page)).toMatchObject({ notes: [], outbox: [] }); expect(await readNotes(request)).toEqual([]);
+  await page.getByTestId('sync-overview').click(); await page.getByRole('button', { name: 'Sync now' }).click();
+  await synced(page); await expect(card(page,'New (conflict copy)')).toBeVisible();
+  expect((await readNotes(request)).map(n => n.title)).toEqual(['New (conflict copy)']);
 });
 
-test('order acknowledgement can delete the next reorder token', async ({ page, context, request }) => {
+test('order acknowledgement preserves the next reorder token and its move', async ({ page, context, request }) => {
   for (const t of ['C','B','A']) { await seed(request,t); }
   const b = await context.newPage(); await ready(page,b); await b.route(/\/api\/notes/, route => route.abort());
   await page.route('**/api/notes/order', async route => {
@@ -80,35 +91,54 @@ test('order acknowledgement can delete the next reorder token', async ({ page, c
   }, { times: 1 });
   try {
     await card(page, 'A').press('ArrowDown'); await paused(page); // server BAC
-    const oldToken = (await readReplica(b)).order?.token; expect(oldToken).toBeTruthy();
+    const oldToken = (await readReplica(b)).order?.token;
     await card(b, 'B').press('ArrowDown'); // B's still-rendered ABC -> ACB
     await expect(b.locator('[data-note-id]').nth(1)).toHaveAccessibleName('Open note: C');
     await expect(b.getByTestId('sync-overview')).toHaveAttribute('title', 'Saved on device');
     const newer = await readReplica(b); expect(newer.order?.token).toBeTruthy(); expect(newer.order?.token).not.toBe(oldToken);
     expect(newer.notes.sort((a,z) => a.position - z.position).map(n => n.title)).toEqual(['A','C','B']);
   } finally { await resume(page); }
-  await synced(page); expect((await readReplica(page)).order).toBeUndefined(); expect((await readNotes(request)).map(n => n.title)).toEqual(['B','A','C']);
-  await expect(page.locator('[data-note-id]').first()).toHaveAccessibleName('Open note: B');
+  await page.getByTestId('sync-overview').click(); await page.getByRole('button', { name: 'Sync now' }).click();
+  await synced(page); expect((await readReplica(page)).order).toBeUndefined(); expect((await readNotes(request)).map(n => n.title)).toEqual(['A','C','B']);
+  await expect(page.locator('[data-note-id]').first()).toHaveAccessibleName('Open note: A');
 });
 
-test('board color can roll back an edit between its read and write', async ({ page, context, request }) => {
-  await seed(request, 'Old'); const b = await context.newPage(); await ready(page,b); await context.setOffline(true);
-  await card(b, 'Old').click(); await card(page, 'Old').click({ button: 'right' });
+test('board color merges with a checkpoint queued immediately before its write', async ({ page, context, request }) => {
+  const id = await seed(request, 'Old'); await ready(page); await context.setOffline(true);
+  await card(page, 'Old').click({ button: 'right' });
   await page.getByRole('menuitem', { name: 'Change color' }).click();
-  await pauseRead(page,'notes');
-  try { await page.getByRole('menuitemradio', { name: 'Mint' }).click(); await paused(page); await editAndClose(b); await b.close(); }
-  finally { await resume(page); }
-  await expect(card(page,'Old')).toHaveCSS('background-color','rgb(219, 235, 225)');
-  await context.setOffline(false); await synced(page); expect((await readNotes(request)).map(n => [n.title,n.color])).toEqual([['Old','mint']]);
+  // Queue the competing writer in the last legal slot *before* the color
+  // transaction is granted. This works with either a split or an atomic read.
+  await page.evaluate(noteId => {
+    // oxlint-disable-next-line typescript/unbound-method -- restore and call with the real DB as receiver
+    const transaction = IDBDatabase.prototype.transaction;
+    IDBDatabase.prototype.transaction = function (...args) {
+      if (this.name === 'shelf' && args[1] === 'readwrite') {
+        IDBDatabase.prototype.transaction = transaction;
+        const prior = this.transaction(['notes','outbox'], 'readwrite');
+        const notes = prior.objectStore('notes'); const r = notes.get(noteId);
+        r.onsuccess = () => {
+          notes.put({ ...r.result, title: 'New' });
+          prior.objectStore('outbox').put({ noteId, type: 'save', expectedVersion: 1, mutationId: crypto.randomUUID() });
+        };
+      }
+      return transaction.apply(this,args);
+    };
+  }, id);
+  await page.getByRole('menuitemradio', { name: 'Mint' }).click();
+  await expect(card(page,'New')).toHaveCSS('background-color','rgb(219, 235, 225)');
+  await context.setOffline(false); await synced(page); expect((await readNotes(request)).map(n => [n.title,n.color])).toEqual([['New','mint']]);
 });
 
-test('board delete completion dismisses another note opened while local progress was pending', async ({ page, request }) => {
+test('board delete completion leaves an unrelated editor usable', async ({ page, request }) => {
   await seed(request,'A'); await seed(request,'B'); await ready(page);
   await pauseRead(page,'outbox');
   try {
     await deleteFromBoard(page,'A'); await paused(page);
     await card(page,'B').click(); await expect(page.getByRole('dialog', { name:'Edit note' })).toBeVisible();
   } finally { await resume(page); }
-  await expect(page.getByRole('dialog', { name:'Edit note' })).not.toBeVisible();
-  await synced(page); expect((await readNotes(request)).map(n => n.title)).toEqual(['B']);
+  await expect(page.getByText('Note permanently deleted', { exact:true })).toBeVisible();
+  await expect(page.getByRole('dialog', { name:'Edit note' })).toBeVisible();
+  await page.getByRole('textbox', { name:'Title' }).fill('Still editing B'); await page.getByRole('button', { name:'Close note', exact:true }).click();
+  await synced(page); expect((await readNotes(request)).map(n => n.title)).toEqual(['Still editing B']);
 });
