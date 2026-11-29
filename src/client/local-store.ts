@@ -615,16 +615,20 @@ async function pullAndMerge(): Promise<boolean> {
     const remoteIds = new Set(remote.notes.map(note => note.id));
     const transaction = (await getDatabase()).transaction(['notes', 'outbox', 'meta', 'blobs'], 'readwrite');
     if (await transaction.objectStore('meta').get('activePull') !== ticket) {await transaction.done; return false;}
-    const pendingOrder = await transaction.objectStore('meta').get('pendingOrder');
+    // A thrown schema error does not roll back successful requests in IDB.
+    // Validate the entire input snapshot before any note/blob/ticket writes.
+    const localRows = z.array(localNoteSchema).parse(await transaction.objectStore('notes').getAll());
+    const localById = new Map(localRows.map(note => [note.id, note]));
+    const pendingOrder = pendingOrderSchema.parse(await transaction.objectStore('meta').get('pendingOrder'));
     const pending = new Set(z.array(outboxSchema).parse(await transaction.objectStore('outbox').getAll()).map(item => item.noteId));
     for (const note of remote.notes) {if (!pending.has(note.id)) {
-      const local = parseOptionalNote(await transaction.objectStore('notes').get(note.id));
+      const local = localById.get(note.id);
       for (const audio of local?.audio ?? []) {if (!note.audio.some(attachment => attachment.id === audio.id)) {
         for (const key of audioBlobKeys(audio)) {await transaction.objectStore('blobs').delete(key);}
       }}
       await transaction.objectStore('notes').put(pendingOrder && local ? { ...note, position: local.position } : note);
     }}
-    for (const local of z.array(localNoteSchema).parse(await transaction.objectStore('notes').getAll())) {
+    for (const local of localRows) {
       if (local.version > 0 && !pending.has(local.id) && !remoteIds.has(local.id)) {
         await transaction.objectStore('notes').delete(local.id);
         for (const audio of local.audio) {for (const key of audioBlobKeys(audio)) {await transaction.objectStore('blobs').delete(key);}}
