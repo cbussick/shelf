@@ -24,7 +24,7 @@ import { clearPreparedDocuments } from './prepared-documents';
 import { NoteContextMenu } from './components/NoteContextMenu';
 import type { MenuTarget } from './components/NoteContextMenu';
 import { clearShares, discardShare, getShare } from './incoming-share';
-import { clearLocalData, deleteLocalNote, hasLocalData, localNotes, localSyncOverview, noteSyncState, pendingLocalChanges, reorderLocalNotes, saveLocalNote, syncNotes } from './local-store';
+import { clearLocalData, deleteLocalNote, hasLocalData, localNotes, localSyncOverview, noteSyncState, pendingLocalChanges, reorderLocalNotes, saveLocalNote, setLocalNotePinned, syncNotes } from './local-store';
 import type { LocalNote, PendingNoteSync } from './local-store';
 
 type SyncState = 'connecting' | 'syncing' | 'synced' | 'local' | 'offline' | 'error';
@@ -344,8 +344,11 @@ function NotesApp({ offlineEntry, locked, onSessionExpired, onLogout }: { offlin
   };
   const pin = useCallback((note: LocalNote) => {
     void (async () => {
-      await persist(() => saveLocalNote({ ...note, pinned: !note.pinned, retainedImages: note.images, newImages: [], retainedAudio: note.audio, newAudio: [] }));
-      setNotes(await localNotes()); notify(note.pinned ? 'Note unpinned' : 'Note pinned'); void synchronize();
+      const exists = await persist(() => setLocalNotePinned(note.id, !note.pinned));
+      setNotes(await localNotes());
+      void synchronize();
+      if (!exists) { notify('This note no longer exists.'); return; }
+      notify(note.pinned ? 'Note unpinned' : 'Note pinned');
       requestAnimationFrame(() => document.querySelector<HTMLElement>(`[data-pin-id="${note.id}"]`)?.focus({ preventScroll: true }));
     })().catch(() => notify('Could not pin note. Try again.'));
   }, [notify, synchronize, persist]);

@@ -255,6 +255,24 @@ export async function saveLocalNote(value: {
   return note;
 }
 
+// A board action owns just this field. The rendered card can predate an edit
+// (or deletion) in another tab, so never use it as the checkpoint payload.
+export async function setLocalNotePinned(id: string, pinned: boolean): Promise<boolean> {
+  const database = await getDatabase();
+  const transaction = database.transaction(['notes', 'outbox'], 'readwrite');
+  const notes = transaction.objectStore('notes');
+  const outbox = transaction.objectStore('outbox');
+  const current = parseOptionalNote(await notes.get(id));
+  if (current && current.pinned !== pinned) {
+    const pending = parseOptionalOperation(await outbox.get(id));
+    const operation = { noteId: id, type: 'save', expectedVersion: pending?.expectedVersion ?? current.version, mutationId: crypto.randomUUID() };
+    await notes.put({ ...current, pinned, updatedAt: new Date().toISOString() });
+    await outbox.put(operation);
+  }
+  await transaction.done;
+  return Boolean(current);
+}
+
 export async function reorderLocalNotes(ids: Array<string>): Promise<void> {
   const database = await getDatabase();
   const transaction = database.transaction(['notes', 'meta'], 'readwrite');
