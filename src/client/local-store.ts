@@ -13,8 +13,8 @@ export type LocalNote = Omit<Note, 'images' | 'audio' | 'version'> & { images: A
 const localImageSchema = imageSchema.extend({ url: z.string(), blobId: z.string().optional() });
 const localAudioSchema = audioSchema.extend({ url: z.string(), blobId: z.string().optional() });
 const localNoteSchema = noteSchema.omit({ images: true, audio: true, version: true, position: true }).extend({ images: z.array(localImageSchema).max(6), audio: z.array(localAudioSchema).default([]), version: z.number().int().nonnegative(), position: z.number().int().default(0) });
-// Only a guarded first-create retirement needs a handoff to a still-open v0
-// editor. Keep it on the owning outbox entry (not an unbounded media cache).
+// While a delete is pending, another open editor can still retain its media.
+// Keep the handoff on the owning operation, not in an unbounded media cache.
 const recoveryMediaSchema = z.array(z.object({ kind: z.enum(['images','audio']), id: z.uuid(), bytes: z.instanceof(Blob).nullable().optional() }));
 type RecoveryMedia = z.infer<typeof recoveryMediaSchema>;
 const outboxSchema = z.object({ noteId: z.uuid(), type: z.enum(['save', 'delete']), expectedVersion: z.number().int().nonnegative(), mutationId: z.uuid(), createId: z.uuid().optional(), retirementVersion: z.number().int().nonnegative().optional(), recoveryMedia: recoveryMediaSchema.optional(), conflictOnly: z.literal(true).optional(), editorSession: z.string().optional(), error: z.string().max(4000).optional() });
@@ -294,9 +294,9 @@ export async function saveLocalNote(value: {
   for (const { key, value: target } of redirect.path) {await transaction.objectStore('meta').put(target, key);}
   await notes.put(note);
   if (value.shareId) {await transaction.objectStore('meta').put(id, `share:${value.shareId}`);}
-  // A stale v0 editor may checkpoint after another tab queued (but hasn't
-  // dispatched) retirement. Its text is owed a fork, not the original UUID.
-  const retirementVersion = existingOperation?.type === 'delete' && value.version === 0
+  // A queued delete owns the original ID, whether or not it has been synced
+  // before. Preserve its version check and publish the later edit separately.
+  const retirementVersion = existingOperation?.type === 'delete'
     ? existingOperation.expectedVersion : existingOperation?.retirementVersion;
   await outbox.put({ noteId: id, type: 'save', expectedVersion, conflictOnly, retirementVersion, recoveryMedia: retirementVersion !== undefined ? existingOperation?.recoveryMedia : undefined, createId: creationLineage(existingOperation), mutationId: crypto.randomUUID(), editorSession: value.editorSession });
   await transaction.objectStore('meta').put(true, 'initialized');
@@ -353,18 +353,27 @@ export async function deleteLocalNote(note: LocalNote, editorSession?: string, s
   const database = await getDatabase();
   const transaction = database.transaction(['notes', 'outbox', 'blobs', 'meta'], 'readwrite');
   const redirect = await editorTarget(transaction.objectStore('meta'), note.id, editorSession, shareId);
-  if (editorSession) {await transaction.objectStore('meta').put({ id: redirect.id, attachments: {}, deleted: true }, redirectKey(editorSession, redirect.id));}
   note = { ...note, id: redirect.id };
   const notes = transaction.objectStore('notes');
   const outbox = transaction.objectStore('outbox');
   const current = parseOptionalNote(await notes.get(note.id));
   const operation = parseOptionalOperation(await outbox.get(note.id));
-  await notes.delete(note.id);
-  // A version-zero save may already be in flight. Keep its deletion queued so
-  // the server acknowledgement can advance the expected version before deleting.
-  if (!current?.version && !operation) {await outbox.delete(note.id);}
-  else {await outbox.put({ noteId: note.id, type: 'delete', expectedVersion: operation?.retirementVersion ?? operation?.expectedVersion ?? current?.version ?? note.version, createId: creationLineage(operation), recoveryMedia: operation?.recoveryMedia, mutationId: crypto.randomUUID() });}
   const attachments = current ?? (redirect.path.length ? { images: [], audio: [] } : note);
+  const expectedVersion = operation?.retirementVersion ?? operation?.expectedVersion ?? current?.version ?? note.version;
+  let recoveryMedia = operation?.recoveryMedia;
+  if (expectedVersion > 0 && !recoveryMedia) {
+    recoveryMedia = retirementManifest(attachments);
+    for (const item of recoveryMedia) {
+      const bytes = await transaction.objectStore('blobs').get(`blob:${item.id}`) ??
+        (item.kind === 'audio' ? await transaction.objectStore('blobs').get(`audio:${item.id}`) : undefined);
+      if (bytes !== undefined) {item.bytes = parseBlob(bytes);}
+    }
+  }
+  if (editorSession) {await transaction.objectStore('meta').put({ id: redirect.id, attachments: {}, deleted: true }, redirectKey(editorSession, redirect.id));}
+  await notes.delete(note.id);
+  // A first save may already be in flight. Leave the deletion queued for its acknowledgement.
+  if (!current?.version && !operation) {await outbox.delete(note.id);}
+  else {await outbox.put({ noteId: note.id, type: 'delete', expectedVersion, createId: creationLineage(operation), recoveryMedia, mutationId: crypto.randomUUID() });}
   for (const image of attachments.images) {if (image.blobId) {await transaction.objectStore('blobs').delete(image.blobId);}}
   for (const audio of attachments.audio) {for (const key of audioBlobKeys(audio)) {await transaction.objectStore('blobs').delete(key);}}
   await transaction.done;
@@ -432,23 +441,30 @@ export async function syncNotes(onProgress?: () => Promise<void>, onUploadChange
     const note = parseOptionalNote(rawNote);
     let serverNote: Note | undefined;
     let preparingRetirement = false;
+    const deleteVersion = entry.type === 'delete' ? entry.expectedVersion : entry.retirementVersion === 0 ? 0 : undefined;
+    const expectedCreateId = deleteVersion === 1 ? entry.createId : undefined;
     try {
       if (entry.error && (typeof navigator === 'undefined' || navigator.onLine)) { await recordSyncError(entry); await onProgress?.(); }
-      if (entry.type === 'delete' || entry.retirementVersion === 0) {
-        // DELETE(0) cannot remove a live note. Resolve the absent/create race
-        // before deciding whether there is a live source to protect.
-        const version = entry.retirementVersion ?? entry.expectedVersion;
-        if (entry.type === 'delete' && version === 1 && entry.createId) {
+      if (deleteVersion !== undefined) {
+        // A positive-version DELETE can remove the only remaining source bytes.
+        if (deleteVersion > 0) {
           preparingRetirement = true;
           if (!await protectRetirement(database, entry)) {queuedIds.push(entry.noteId); continue;}
           preparingRetirement = false;
         }
-        await api.deleteNote(entry.noteId, version, version === 1 ? entry.createId : undefined);
+        await api.deleteNote(entry.noteId, deleteVersion, expectedCreateId);
         if (entry.type === 'delete') {
           await acknowledgeDelete(await getDatabase(), entry.noteId, entry.mutationId);
           await onProgress?.(); continue;
         }
-      } else if (note && entry.retirementVersion === undefined) {
+      } else if (note && entry.retirementVersion !== undefined) {
+        // Two operations share this slot. Reconcile with the server before
+        // splitting them: a newer remote edit keeps the original, and an
+        // unreachable server leaves the checkpoint intact for the next sync.
+        preparingRetirement = true;
+        serverNote = (await api.notes()).notes.find(item => item.id === entry.noteId);
+        preparingRetirement = false;
+      } else if (note) {
         const images = await uploadMedia(database, entry.conflictOnly ? [] : note.images), audio = await uploadMedia(database, entry.conflictOnly ? [] : note.audio);
         const files = images.uploads.map(({attachment, blob}) => new File([blob], attachment.alt || 'image', {type: attachment.mimeType}));
         const audioFiles = audio.uploads.map(({attachment, blob}) => new File([blob], attachment.name || 'recording', {type: attachment.mimeType}));
@@ -494,7 +510,14 @@ export async function syncNotes(onProgress?: () => Promise<void>, onUploadChange
             // Direct delivery of the 201 is another path to the same retry.
             const created = entry.createId ?? entry.mutationId;
             if (latestOperation.createId === created) {await outbox.put({ ...latestOperation, expectedVersion: 1, recoveryMedia: latestOperation.recoveryMedia ?? retirementManifest(result.note) });}
-          } else {await outbox.put({ ...latestOperation, expectedVersion: result.note.version });}
+          } else {
+            // If a locally acknowledged update advanced the version while an
+            // editor was carrying a pending delete, advance that delete too.
+            if (entry.expectedVersion > 0 && latestOperation.retirementVersion === entry.expectedVersion && result.note.version === entry.expectedVersion + 1) {
+              latestOperation.retirementVersion = result.note.version;
+            }
+            await outbox.put({ ...latestOperation, expectedVersion: result.note.version });
+          }
         }
         await transaction.done;
         await removeBlobs(note);
@@ -514,9 +537,16 @@ export async function syncNotes(onProgress?: () => Promise<void>, onUploadChange
       }
       const reply = errorResponseSchema.safeParse(error.body);
       serverNote = reply.success ? reply.data.note : undefined;
-      if (entry.type === 'delete' || entry.retirementVersion === 0) {
-        const matched = (entry.retirementVersion ?? entry.expectedVersion) === 0 && entry.createId !== undefined && reply.success &&
-          reply.data.createId === entry.createId && serverNote?.id === entry.noteId && serverNote.version === 1;
+      if (deleteVersion !== undefined) {
+        // DELETE of an absent note succeeds. A real rejection identifies a live
+        // row at another version (or a different creation at the guarded v1).
+        if (!reply.success || !serverNote || serverNote.id !== entry.noteId ||
+          (serverNote.version === deleteVersion && (expectedCreateId === undefined || reply.data.createId === expectedCreateId))) {
+          const invalid = new ApiError('Could not confirm the delete. Sync again to retry.', 409);
+          await reportSyncFailure(entry, invalid, onProgress); throw invalid;
+        }
+        const matched = deleteVersion === 0 && entry.createId !== undefined &&
+          reply.data.createId === entry.createId && serverNote.version === 1;
         if (matched || entry.type === 'delete') {
           await acknowledgeDelete(await getDatabase(), entry.noteId, entry.mutationId, matched ? serverNote : undefined);
           if (matched) {queuedIds.push(entry.noteId);} else {conflict = true;}
@@ -559,15 +589,16 @@ export async function syncNotes(onProgress?: () => Promise<void>, onUploadChange
       for (const attachment of copy.blobs) {await transaction.objectStore('blobs').put(attachment.blob, attachment.blobId);}
       // Commit both debts together: only expose a dispatchable retirement
       // once the replacement, its bytes and its upload are durable in IDB.
-      const retireLiveSource = operation.retirementVersion !== undefined && operation.retirementVersion > 0;
+      const retireLiveSource = operation.retirementVersion !== undefined && operation.retirementVersion > 0 &&
+        (!serverNote || serverNote.version === operation.retirementVersion);
       if (retireLiveSource) {
         await transaction.objectStore('outbox').put({ noteId: entry.noteId, type: 'delete', expectedVersion: operation.retirementVersion,
           createId: operation.createId, recoveryMedia: copy.recoveryMedia, mutationId: crypto.randomUUID() });
       } else {await transaction.objectStore('outbox').delete(entry.noteId);}
-      for (const audio of latest.audio) {if (!serverNote?.audio.some(attachment => attachment.id === audio.id)) {
+      for (const audio of latest.audio) {if (retireLiveSource || !serverNote?.audio.some(attachment => attachment.id === audio.id)) {
         for (const key of audioBlobKeys(audio)) {await transaction.objectStore('blobs').delete(key);}
       }}
-      if (serverNote) {await transaction.objectStore('notes').put(serverNote);}
+      if (serverNote && !retireLiveSource) {await transaction.objectStore('notes').put(serverNote);}
       else {await transaction.objectStore('notes').delete(entry.noteId);}
       await transaction.objectStore('notes').put(copy.note);
       await transaction.objectStore('outbox').put({ ...copy.operation, editorSession: operation.editorSession });
@@ -717,7 +748,7 @@ async function conflictBytes(database: IDBPDatabase<LocalDatabase>, keys: Array<
   }
 }
 
-function retirementManifest(note: Note): RecoveryMedia {
+function retirementManifest(note: Pick<Note, 'images' | 'audio'>): RecoveryMedia {
   return [...note.images.map(i => ({ kind: 'images' as const, id: i.id })), ...note.audio.map(a => ({ kind: 'audio' as const, id: a.id }))];
 }
 
@@ -726,7 +757,7 @@ async function protectRetirement(database: IDBPDatabase<LocalDatabase>, entry: z
   let manifest = entry.recoveryMedia;
   if (!manifest) {
     const source = (await api.notes()).notes.find(n => n.id === entry.noteId);
-    manifest = source?.version === 1 ? retirementManifest(source) : [];
+    manifest = source?.version === entry.expectedVersion ? retirementManifest(source) : [];
   }
   if (entry.recoveryMedia && manifest.every(item => item.bytes !== undefined)) {return true;}
   const staged: RecoveryMedia = [];

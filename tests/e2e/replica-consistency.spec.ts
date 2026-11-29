@@ -123,6 +123,58 @@ test('delete conflict preserves both the remote note and the subsequent local ed
   expect((await readNotes(request)).map(n => n.title).sort()).toEqual(['Newest (conflict copy)', 'Remote']);
 });
 
+test('an offline delete of a synced note keeps later typing under a fresh ID', async ({ page, context, request }) => {
+  const original = await write(request, 'Already synced'); const editor = await context.newPage();
+  await open(page); await open(editor); await card(editor, 'Already synced').click();
+  await context.setOffline(true);
+  await card(page, 'Already synced').click({button:'right'}); await page.getByRole('menuitem', {name:'Delete', exact:true}).click();
+  await page.getByRole('button', {name:'Delete note', exact:true}).click();
+  await expect.poll(async () => (await readReplica(page)).outbox).toEqual([{type:'delete'}]); await page.close();
+  await change(editor, 'Keep my later typing'); await context.setOffline(false); await synced(editor);
+  const notes = await readNotes(request); expect(notes).toHaveLength(1);
+  expect(notes[0].id).not.toBe(original); expect(notes[0].title).toBe('Keep my later typing (conflict copy)');
+  expect((await readReplica(editor)).outbox).toEqual([]);
+});
+
+test('a later edit keeps its photo across an in-flight delete of a synced note', async ({page, context, request}) => {
+  const id = crypto.randomUUID(); const bytes = await readFile('tests/fixtures/image.jpg');
+  const fields = { id, title:'Photo', body:'', color:'paper', pinned:false, expectedVersion:0, retainedImageIds:[] };
+  expect((await request.put(`/api/notes/${id}`, {multipart:{ payload:JSON.stringify(fields), images:{name:'photo.jpg', mimeType:'image/jpeg', buffer:bytes} }})).status()).toBe(201);
+  const [source] = await readNotes(request); await write(request, 'Photo v2', id, 1, [source.images[0].id]);
+  const editor = await context.newPage(); await open(page); await open(editor); await card(editor, 'Photo v2').click();
+  await editor.route('**/api/**', r => r.abort('internetdisconnected'));
+  const wait = barrier(); await page.route(`**/api/notes/${id}`, async r => { if (r.request().method() === 'DELETE') {await wait.hold();} await r.continue(); });
+  const deleted = page.waitForResponse(r => r.request().method() === 'DELETE');
+  try {
+    await card(page, 'Photo v2').click({button:'right'}); await page.getByRole('menuitem', {name:'Delete', exact:true}).click();
+    await page.getByRole('button', {name:'Delete note', exact:true}).click(); await wait.arrived;
+    await change(editor, 'Later words and photo'); expect((await readReplica(editor)).outbox).toEqual([{type:'save'}]); await editor.close();
+  } finally {wait.release();}
+  expect((await deleted).status()).toBe(204); await pull(page); await synced(page);
+  const notes = await readNotes(request); expect(notes).toHaveLength(1);
+  expect(notes[0].id).not.toBe(id); expect(notes[0].title).toBe('Later words and photo (conflict copy)'); expect(notes[0].images).toHaveLength(1);
+  expect(await (await request.get(notes[0].images[0].url)).body()).toEqual(bytes);
+});
+
+test('a delete survives unrecognized conflict replies and succeeds on retry', async ({ page, request }) => {
+  const id = await write(request, 'Delete me'); const [original] = await readNotes(request); await open(page);
+  const replies = [{ unexpected:true }, {error:'No evidence'}, {error:'Wrong note', note:{...original, id:crypto.randomUUID()}}, {error:'Same version', note:original}];
+  let body = replies[0];
+  const endpoint = `**/api/notes/${id}`;
+  await page.route(endpoint, route => route.request().method() === 'DELETE' ? route.fulfill({ status:409, contentType:'application/json', body:JSON.stringify(body) }) : route.continue());
+  await card(page, 'Delete me').click({button:'right'}); await page.getByRole('menuitem', {name:'Delete', exact:true}).click();
+  await page.getByRole('button', {name:'Delete note', exact:true}).click();
+  const attention = () => expect(page.getByTestId('sync-overview')).toHaveAttribute('title','Sync needs attention');
+  await attention();
+  for (body of replies.slice(1)) {
+    const reply = page.waitForResponse(r => r.request().method() === 'DELETE'); await page.reload(); await reply; await attention();
+    expect((await readReplica(page)).outbox).toEqual([{type:'delete'}]);
+    expect((await readNotes(request)).map(n => n.id)).toEqual([id]);
+  }
+  await page.unroute(endpoint); await pull(page); await synced(page);
+  expect(await readNotes(request)).toEqual([]); expect((await readReplica(page)).outbox).toEqual([]);
+});
+
 test('a content acknowledgement preserves a move made during upload', async ({ page, request }) => {
   await write(request, 'B'); const id = await write(request, 'A'); await open(page);
   const wait = barrier();
