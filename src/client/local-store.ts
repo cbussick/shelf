@@ -13,11 +13,16 @@ export type LocalNote = Omit<Note, 'images' | 'audio' | 'version'> & { images: A
 const localImageSchema = imageSchema.extend({ url: z.string(), blobId: z.string().optional() });
 const localAudioSchema = audioSchema.extend({ url: z.string(), blobId: z.string().optional() });
 const localNoteSchema = noteSchema.omit({ images: true, audio: true, version: true, position: true }).extend({ images: z.array(localImageSchema).max(6), audio: z.array(localAudioSchema).default([]), version: z.number().int().nonnegative(), position: z.number().int().default(0) });
-const outboxSchema = z.object({ noteId: z.uuid(), type: z.enum(['save', 'delete']), expectedVersion: z.number().int().nonnegative(), mutationId: z.uuid(), createId: z.uuid().optional(), retirementVersion: z.number().int().nonnegative().optional(), expectedCreateId: z.uuid().optional(), editorSession: z.string().optional(), error: z.string().max(4000).optional() });
+const outboxSchema = z.object({ noteId: z.uuid(), type: z.enum(['save', 'delete']), expectedVersion: z.number().int().nonnegative(), mutationId: z.uuid(), createId: z.uuid().optional(), retirementVersion: z.number().int().nonnegative().optional(), editorSession: z.string().optional(), error: z.string().max(4000).optional() });
 const parseNote = (value: unknown) => localNoteSchema.parse(value);
 const parseOperation = (value: unknown) => outboxSchema.parse(value);
 const parseOptionalNote = (value: unknown) => value === undefined ? undefined : parseNote(value);
 const parseOptionalOperation = (value: unknown) => value === undefined ? undefined : parseOperation(value);
+// Only a first PUT has a creation identity. Its mutation ID is the fallback
+// sent by syncNotes. A later update's mutation ID is never creation proof.
+function creationLineage(operation: z.infer<typeof outboxSchema> | undefined) {
+  return operation?.createId ?? (operation?.type === 'save' && operation.expectedVersion === 0 ? operation.mutationId : undefined);
+}
 const parseBlob = (value: unknown) => z.instanceof(Blob).parse(value);
 const pendingOrderSchema = z.object({ token: z.string(), stamp: orderStampSchema.optional() }).optional();
 
@@ -286,7 +291,7 @@ export async function saveLocalNote(value: {
   // dispatched) retirement. Its text is owed a fork, not the original UUID.
   const retirementVersion = existingOperation?.type === 'delete' && value.version === 0
     ? existingOperation.expectedVersion : existingOperation?.retirementVersion;
-  await outbox.put({ noteId: id, type: 'save', expectedVersion, retirementVersion, expectedCreateId: existingOperation?.expectedCreateId, createId: existingOperation?.createId ?? existingOperation?.mutationId, mutationId: crypto.randomUUID(), editorSession: value.editorSession });
+  await outbox.put({ noteId: id, type: 'save', expectedVersion, retirementVersion, createId: creationLineage(existingOperation), mutationId: crypto.randomUUID(), editorSession: value.editorSession });
   await transaction.objectStore('meta').put(true, 'initialized');
   await transaction.done;
   return note;
@@ -302,7 +307,7 @@ export async function updateBoardField(id: string, field: { pinned: boolean } | 
   const current = parseOptionalNote(await notes.get(id));
   if (current && ('pinned' in field ? current.pinned !== field.pinned : current.color !== field.color)) {
     const pending = parseOptionalOperation(await outbox.get(id));
-    const operation = { noteId: id, type: 'save', expectedVersion: pending?.expectedVersion ?? current.version, createId: pending?.createId ?? pending?.mutationId, retirementVersion: pending?.retirementVersion, expectedCreateId: pending?.expectedCreateId, mutationId: crypto.randomUUID() };
+    const operation = { noteId: id, type: 'save', expectedVersion: pending?.expectedVersion ?? current.version, createId: creationLineage(pending), retirementVersion: pending?.retirementVersion, mutationId: crypto.randomUUID() };
     await notes.put({ ...current, ...field, updatedAt: new Date().toISOString() });
     await outbox.put(operation);
   }
@@ -351,7 +356,7 @@ export async function deleteLocalNote(note: LocalNote, editorSession?: string, s
   // A version-zero save may already be in flight. Keep its deletion queued so
   // the server acknowledgement can advance the expected version before deleting.
   if (!current?.version && !operation) {await outbox.delete(note.id);}
-  else {await outbox.put({ noteId: note.id, type: 'delete', expectedVersion: operation?.retirementVersion ?? operation?.expectedVersion ?? current?.version ?? note.version, expectedCreateId: operation?.expectedCreateId, createId: operation?.createId ?? operation?.mutationId, mutationId: crypto.randomUUID() });}
+  else {await outbox.put({ noteId: note.id, type: 'delete', expectedVersion: operation?.retirementVersion ?? operation?.expectedVersion ?? current?.version ?? note.version, createId: creationLineage(operation), mutationId: crypto.randomUUID() });}
   const attachments = current ?? (redirect.path.length ? { images: [], audio: [] } : note);
   for (const image of attachments.images) {if (image.blobId) {await transaction.objectStore('blobs').delete(image.blobId);}}
   for (const audio of attachments.audio) {for (const key of audioBlobKeys(audio)) {await transaction.objectStore('blobs').delete(key);}}
@@ -365,7 +370,7 @@ async function acknowledgeDelete(database: IDBPDatabase<LocalDatabase>, id: stri
   if (latest?.mutationId === mutationId) {
     if (matchedCreate) {
       const advance = latest.type === 'delete' ? { expectedVersion: 1 } : { retirementVersion: 1 };
-      await outbox.put({ ...latest, ...advance, expectedCreateId: latest.createId });
+      await outbox.put({ ...latest, ...advance });
     }
     else {await outbox.delete(id);}
   }
@@ -424,7 +429,8 @@ export async function syncNotes(onProgress?: () => Promise<void>, onUploadChange
       if (entry.type === 'delete' || entry.retirementVersion === 0) {
         // DELETE(0) cannot remove a live note. Resolve the absent/create race
         // before deciding whether there is a live source to protect.
-        await api.deleteNote(entry.noteId, entry.retirementVersion ?? entry.expectedVersion, entry.expectedCreateId);
+        const version = entry.retirementVersion ?? entry.expectedVersion;
+        await api.deleteNote(entry.noteId, version, version === 1 ? entry.createId : undefined);
         if (entry.type === 'delete') {
           await acknowledgeDelete(await getDatabase(), entry.noteId, entry.mutationId);
           await onProgress?.(); continue;
@@ -474,7 +480,7 @@ export async function syncNotes(onProgress?: () => Promise<void>, onUploadChange
           if (latestOperation.type === 'delete' && entry.expectedVersion === 0) {
             // Direct delivery of the 201 is another path to the same retry.
             const created = entry.createId ?? entry.mutationId;
-            if (latestOperation.createId === created) {await outbox.put({ ...latestOperation, expectedVersion: result.note.version, expectedCreateId: created });}
+            if (latestOperation.createId === created) {await outbox.put({ ...latestOperation, expectedVersion: 1 });}
           } else {await outbox.put({ ...latestOperation, expectedVersion: result.note.version });}
         }
         await transaction.done;
@@ -533,7 +539,9 @@ export async function syncNotes(onProgress?: () => Promise<void>, onUploadChange
       database = await getDatabase();
       const transaction = database.transaction(['notes', 'outbox', 'blobs', 'meta'], 'readwrite');
       const currentOperation = parseOptionalOperation(await transaction.objectStore('outbox').get(entry.noteId));
-      if (currentOperation?.mutationId !== operation.mutationId) {await transaction.done; continue;}
+      // A first-create acknowledgement can advance retirement on the same
+      // mutation while byte preparation yields. Re-read that debt as well.
+      if (currentOperation?.mutationId !== operation.mutationId || currentOperation.retirementVersion !== operation.retirementVersion) {await transaction.done; continue;}
       await transaction.objectStore('meta').delete('activePull');
       for (const attachment of copy.blobs) {await transaction.objectStore('blobs').put(attachment.blob, attachment.blobId);}
       // Commit both debts together: only expose a dispatchable retirement
@@ -541,7 +549,7 @@ export async function syncNotes(onProgress?: () => Promise<void>, onUploadChange
       const retireLiveSource = operation.retirementVersion !== undefined && operation.retirementVersion > 0;
       if (retireLiveSource) {
         await transaction.objectStore('outbox').put({ noteId: entry.noteId, type: 'delete', expectedVersion: operation.retirementVersion,
-          createId: operation.createId, expectedCreateId: operation.expectedCreateId ?? operation.createId, mutationId: crypto.randomUUID() });
+          createId: operation.createId, mutationId: crypto.randomUUID() });
       } else {await transaction.objectStore('outbox').delete(entry.noteId);}
       for (const audio of latest.audio) {if (!serverNote?.audio.some(attachment => attachment.id === audio.id)) {
         for (const key of audioBlobKeys(audio)) {await transaction.objectStore('blobs').delete(key);}
