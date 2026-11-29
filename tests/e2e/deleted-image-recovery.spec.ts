@@ -36,7 +36,24 @@ test('a retired image draft recovers later text and available bytes on retry', a
   await expect(overview).toHaveAttribute('title', 'Sync needs attention');
   expect(await readNotes(request)).toEqual([]);
   expect(await readReplica(page)).toMatchObject({ notes: [{title:'Later text'}], outbox: [{type:'save'}] });
-  await page.unroute('**/api/images/*'); await overview.click(); await page.getByRole('button', {name:'Sync now'}).click();
+  await page.unroute('**/api/images/*');
+  // A throwing IndexedDB read is not a successful read of an absent key.
+  await page.evaluate(() => {
+    // oxlint-disable-next-line typescript/unbound-method -- delegate to the original receiver
+    const get = IDBObjectStore.prototype.get;
+    IDBObjectStore.prototype.get = function (key) {
+      if (this.name === 'blobs') {
+        IDBObjectStore.prototype.get = get;
+        throw new DOMException('Temporary attachment read failure', 'UnknownError');
+      }
+      return get.call(this, key);
+    };
+  });
+  await overview.click(); await page.getByRole('button', {name:'Sync now'}).click();
+  await expect(overview).toHaveAttribute('title','Sync needs attention'); await overview.click();
+  await expect(page.getByRole('alert')).toContainText('Temporary attachment read failure');
+  expect(await readNotes(request)).toEqual([]);
+  await page.getByRole('button', {name:'Sync now'}).click();
   await expect(page.getByRole('button', {name:'Synced', exact:true})).toBeVisible();
   const notes = await readNotes(request); expect(notes).toHaveLength(1);
   const [copy] = notes; expect(copy.title).toBe('Later text (conflict copy)'); expect(copy.body).toContain('image.jpg');

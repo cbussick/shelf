@@ -44,8 +44,8 @@ for (const laterEdit of [false, true]) {
   });
 }
 
-for (const remoteEdit of [false, true]) {
-  test(`cross-tab delete while first create reply is held: ${remoteEdit ? 'preserve a later server edit' : 'finish deleting our creation'}`, async ({ page, context, request }) => {
+for (const delivery of ['own create', 'remote edit before delete', 'remote edit before retry'] as const) {
+  test(`cross-tab delete while first create reply is held: ${delivery}`, async ({ page, context, request }) => {
     await page.goto('/'); await expect(page.getByRole('button', { name: 'Synced', exact: true })).toBeVisible();
     let release!: () => void, arrive!: () => void;
     const resume = new Promise<void>(resolve => {release = resolve;});
@@ -61,9 +61,17 @@ for (const remoteEdit of [false, true]) {
     try {
       const b = await context.newPage(); await b.route('**/api/notes/*', r => r.request().method() === 'PUT' ? r.abort() : r.continue());
       await b.goto('/'); const card = b.getByRole('button', { name: 'Open note: Created here' }); await expect(card).toBeVisible();
-      if (remoteEdit) {
+      const editRemotely = async () => {
         const reply = await request.put(`/api/notes/${first.id}`, { multipart: { payload: JSON.stringify({ ...first, title: 'Remote v2', expectedVersion: 1, retainedImageIds: [] }) } });
         expect(reply.status()).toBe(200);
+      };
+      if (delivery === 'remote edit before delete') {await editRemotely();}
+      if (delivery === 'remote edit before retry') {
+        let deletes = 0;
+        await b.route(`**/api/notes/${first.id}`, async r => {
+          if (r.request().method() === 'DELETE' && ++deletes === 2) {await editRemotely();}
+          await r.fallback();
+        });
       }
       await card.click({ button: 'right' }); await b.getByRole('menuitem', { name: 'Delete', exact: true }).click();
       const firstDelete = b.waitForResponse(r => r.request().method() === 'DELETE');
@@ -72,8 +80,8 @@ for (const remoteEdit of [false, true]) {
       await expect(b.getByRole('button', { name: 'Synced', exact: true })).toBeVisible(); await b.close();
     } finally {release();}
     await expect(page.getByRole('button', { name: 'Synced', exact: true })).toBeVisible();
-    expect((await readNotes(request)).map(n => [n.id,n.title])).toEqual(remoteEdit ? [[first.id,'Remote v2']] : []);
-    await expect(page.locator('[data-note-id]')).toHaveCount(remoteEdit ? 1 : 0);
+    expect((await readNotes(request)).map(n => [n.id,n.title])).toEqual(delivery === 'own create' ? [] : [[first.id,'Remote v2']]);
+    await expect(page.locator('[data-note-id]')).toHaveCount(delivery === 'own create' ? 0 : 1);
   });
 }
 

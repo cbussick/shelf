@@ -24,7 +24,7 @@ test('rejecting a malformed pull transaction preserves rows, bytes and generatio
         notes.put({...note, audio:[{id:audioId, name:'old.wav', url:`/api/audio/${audioId}`, mimeType:'audio/wav', size:4, duration:null}]});
         blobs.put(new Blob(['kept']), `audio:${audioId}`); meta.put(ticket,'activePull'); notes.put({id:bad, title:'Incomplete row'});
       } else if (action === 'repair') {notes.delete(bad);}
-      const [note, blob, generation, invalid] = await Promise.all([read(notes.get(id)),read(blobs.get(`audio:${audioId}`)),read(meta.get('activePull')),read(notes.get(bad))]);
+      const [note, blob, generation, invalid] = await Promise.all([read(notes.get(id)),read<unknown>(blobs.get(`audio:${audioId}`)),read(meta.get('activePull')),read(notes.get(bad))]);
       await done;
       // IDB stores untyped values; identify the Blob in the browser realm.
       // oxlint-disable-next-line @nkzw/no-instanceof
