@@ -528,17 +528,28 @@ export async function syncNotes(onProgress?: () => Promise<void>, onUploadChange
   }
 
   if (connection !== 'unauthorized') {try {
-    // A missing row has no version to compare. Fence the entire list (including
-    // positions and absences) against later pulls, acknowledgements and sign-out.
-    const ticket = crypto.randomUUID();
-    await database.put('meta', ticket, 'activePull');
+    if (!await pullAndMerge() && !await pullAndMerge()) {
+      throw new Error('This device changed during both sync attempts. Sync again.');
+    }
+  } catch (error) {
+    if (!(error instanceof ApiError && (error.status === 0 || error.status === 401))) {throw error;}
+    connection = error.status === 0 ? 'offline' : 'unauthorized';
+  }}
+  return { notes: await localNotes(), pending: await pendingLocalChanges(), conflict, conflictCopies, missingAttachments, connection };
+}
+
+async function pullAndMerge(): Promise<boolean> {
+    // Overlapping reads share a generation. Starting (or failing) another GET
+    // does not change the replica. Only an ack, clear or committed merge fences it.
+    const start = (await getDatabase()).transaction('meta', 'readwrite');
+    const previous = z.uuid().optional().parse(await start.store.get('activePull'));
+    const ticket = previous ?? crypto.randomUUID();
+    if (!previous) {await start.store.put(ticket, 'activePull');}
+    await start.done;
     const remote = await api.notes();
-    database = await getDatabase();
     const remoteIds = new Set(remote.notes.map(note => note.id));
-    // Read pending edits in the same transaction that merges remote notes.
-    // Otherwise another tab can save between the check and the overwrite.
-    const transaction = database.transaction(['notes', 'outbox', 'meta', 'blobs'], 'readwrite');
-    if (await transaction.objectStore('meta').get('activePull') === ticket) {
+    const transaction = (await getDatabase()).transaction(['notes', 'outbox', 'meta', 'blobs'], 'readwrite');
+    if (await transaction.objectStore('meta').get('activePull') !== ticket) {await transaction.done; return false;}
     const pendingOrder = await transaction.objectStore('meta').get('pendingOrder');
     const pending = new Set(z.array(outboxSchema).parse(await transaction.objectStore('outbox').getAll()).map(item => item.noteId));
     for (const note of remote.notes) {if (!pending.has(note.id)) {
@@ -555,13 +566,9 @@ export async function syncNotes(onProgress?: () => Promise<void>, onUploadChange
       }
     }
     await transaction.objectStore('meta').put(true, 'initialized');
-    }
+    await transaction.objectStore('meta').delete('activePull');
     await transaction.done;
-  } catch (error) {
-    if (!(error instanceof ApiError && (error.status === 0 || error.status === 401))) {throw error;}
-    connection = error.status === 0 ? 'offline' : 'unauthorized';
-  }}
-  return { notes: await localNotes(), pending: await pendingLocalChanges(), conflict, conflictCopies, missingAttachments, connection };
+    return true;
 }
 
 export async function audioSource(audio: LocalAudio): Promise<string> {

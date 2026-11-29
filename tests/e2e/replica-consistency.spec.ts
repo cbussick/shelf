@@ -51,6 +51,25 @@ test('sign-out preserves a checkpoint made after the empty queue check', async (
   await expect(card(page, 'Not uploaded')).toBeVisible(); expect((await readNotes(page.request)).map(n => n.title)).toEqual(['Not uploaded']);
 });
 
+test('a failed later pull cannot suppress a successful list and report Synced', async ({ page, context, request }) => {
+  const id = await write(request, 'Old');
+  const b = await context.newPage(); await open(page); await open(b);
+  await write(request, 'New', id, 1);
+  const wait = barrier();
+  await page.route('**/api/notes', async route => {
+    const response = await route.fetch(); expect(response.ok()).toBe(true);
+    await wait.hold(); await route.fulfill({ response });
+  }, { times: 1 });
+  try {
+    await pull(page); await wait.arrived;
+    await b.route('**/api/notes', route => route.abort('internetdisconnected'));
+    await pull(b); await expect(b.getByTestId('sync-overview')).toHaveAttribute('title', 'Offline');
+  } finally {wait.release();}
+  await synced(page);
+  expect((await readReplica(page)).notes.map(n => n.title)).toEqual(['New']);
+  await expect(card(page, 'New')).toBeVisible();
+});
+
 test('an older pull cannot roll back a newer acknowledged note', async ({ page, context, request }) => {
   await write(request, 'Old'); const b = await context.newPage(); await open(page); await open(b);
   const wait = barrier();
