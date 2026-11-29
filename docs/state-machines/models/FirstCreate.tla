@@ -1,12 +1,13 @@
 ----------------------------- MODULE FirstCreate -----------------------------
-\* One in-flight PUT(v0), one DELETE(v0), optional competing creation OR
+EXTENDS Naturals
+\* Two deliveries of the same first PUT(v0), one DELETE(v0), optional competing creation OR
 \* edit to v2 (including between a matching 409 and retry), one stale editor.
 CONSTANT Protocol
 VARIABLES server, retired, put, del, foreign, later, pending, copy
 vars == <<server,retired,put,del,foreign,later,pending,copy>>
-Init == /\ server = "absent" /\ retired = FALSE /\ put = "sent" /\ del = "sent"
+Init == /\ server = "absent" /\ retired = FALSE /\ put = 0 /\ del = "sent"
         /\ foreign = FALSE /\ later = FALSE /\ pending = FALSE /\ copy = FALSE
-Create == /\ put = "sent" /\ put' = "done"
+Create == /\ put < 2 /\ put' = put + 1
           /\ server' = (IF ~retired /\ server = "absent" THEN "own1" ELSE server)
           /\ UNCHANGED <<del,retired,foreign,later,pending,copy>>
 Remote == /\ ~foreign /\ ~retired /\ del # "removed" /\ foreign' = TRUE
@@ -19,7 +20,8 @@ Delete == /\ del = "sent" /\ UNCHANGED <<server,put,foreign,later,pending,copy>>
 LegacyRemove == /\ del = "retry1" /\ server = "own1" /\ server' = "absent"
                 /\ UNCHANGED <<put,del,foreign,later,pending,copy,retired>>
 Retry == /\ del = "retry1" /\ UNCHANGED <<put,foreign,later,pending,copy>>
-         /\ IF server = "own1" \/ Protocol = "force" \/ (Protocol = "versionOnly" /\ server = "other1") THEN /\ server' = "absent" /\ retired' = TRUE /\ del' = "removed"
+         /\ IF server = "own1" \/ (server = "absent" /\ Protocol # "rejectAbsent") \/ Protocol = "force" \/ (Protocol = "versionOnly" /\ server = "other1")
+            THEN /\ server' = "absent" /\ retired' = TRUE /\ del' = "removed"
             ELSE /\ del' = "cancelled" /\ UNCHANGED <<retired,server>>
 Edit == /\ del \in {"sent","retry1","removed"} /\ ~later /\ later' = TRUE /\ pending' = TRUE
         /\ del' = (IF Protocol = "replaceDebt" /\ del = "sent" THEN "cancelled" ELSE del)

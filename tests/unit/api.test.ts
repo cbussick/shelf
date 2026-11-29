@@ -74,6 +74,24 @@ describe('authentication gates', () => {
   });
 });
 
+describe('first-create retirement', () => {
+  it('fences a delayed duplicate when a legacy delete removed the note between proof and retry', async () => {
+    await setup();
+    const id = crypto.randomUUID(), createId = crypto.randomUUID();
+    const path = `/api/notes/${id}`;
+    const payload = JSON.stringify({ id, createId, title: 'Delete me', body: '', color: 'paper', pinned: false, expectedVersion: 0, retainedImageIds: [] });
+    const deliverFirstSave = () => agent.put(path).field('payload', payload);
+    expect((await deliverFirstSave()).status).toBe(201);
+    const proof = await agent.delete(path).send({ expectedVersion: 0, retireId: true });
+    expect(proof.status).toBe(409); expect(proof.body).toMatchObject({ createId, note: { id, version: 1 } });
+    expect((await agent.delete(path).send({ expectedVersion: 1 })).status).toBe(204);
+    // The row and its creation record are gone. Absence is not a live foreign note.
+    expect((await agent.delete(path).send({ expectedVersion: 1, expectedCreateId: createId, retireId: true })).status).toBe(204);
+    expect((await deliverFirstSave()).status).toBe(409);
+    expect(noteListResponseSchema.parse((await agent.get('/api/notes')).body).notes).toEqual([]);
+  });
+});
+
 describe('storage', () => {
   it('keeps owner and notes when a stopped database is moved to the Shelf filename', async () => {
     await setup();
