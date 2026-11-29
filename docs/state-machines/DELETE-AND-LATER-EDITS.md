@@ -9,4 +9,6 @@ This supersedes the two deferred cases in [THREE-REPAIRS.md](THREE-REPAIRS.md). 
 
 The finite `EstablishedDelete` model explores one established version, one stale editor, one competing remote edit, and an unexpected conflict reply. Its two controls discard the delete on checkpoint or on a bad reply, respectively; both violate `KeepBothIntents`. Real Chromium/SQLite checks cover reload, retry and the attachment bytes; these are not a proof of liveness or recovery after device storage eviction. An old client or server must be refreshed to use the new protocol. Bytes that were already unavailable cannot be reconstructed.
 
+Verification at `d6b033c` (subsequent changes are documentation only): the full browser suite passed 296/296 with two workers and no retries; unit tests passed 86/86. Build, typecheck, lint and both Knip modes passed. The two original independent delete tests first failed on `d1e9faa`; both then passed unchanged, alongside the seven most recent repair witnesses and five earlier controls. The model runner completed 34 passing configurations and 38 deliberately broken controls, each violating its expected invariant.
+
 Replay the repo checks with `bash docs/state-machines/check.sh` and `npx playwright test`. Work from a disposable data directory; the browser fixture makes a separate temporary server and database for each test.
