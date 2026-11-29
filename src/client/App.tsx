@@ -64,6 +64,8 @@ export function App() {
 function NotesApp({ offlineEntry, locked, onSessionExpired, onLogout }: { offlineEntry: boolean; locked: boolean; onSessionExpired: () => void; onLogout: () => void }) {
   const workspace = useRef<HTMLDivElement>(null);
   const lockedRef = useRef(locked);
+  const logoutInProgress = useRef(false);
+  const [signingOut, setSigningOut] = useState(false);
 
   const unsaved = useRef(false);
   const setUnsaved = useCallback((dirty: boolean) => { unsaved.current = dirty; }, []);
@@ -179,6 +181,7 @@ function NotesApp({ offlineEntry, locked, onSessionExpired, onLogout }: { offlin
     void updateEditorSync(!navigator.onLine);
   }, [updateEditorSync]);
   const openEditor = useCallback((value: EditorSession) => {
+    if (logoutInProgress.current) {return;}
     const entry = editorEntry(value, crypto.randomUUID());
     activeEditorKeyRef.current = entry.key;
     resetEditorStatus(value.note?.id);
@@ -267,7 +270,7 @@ function NotesApp({ offlineEntry, locked, onSessionExpired, onLogout }: { offlin
 
   useEffect(() => {
     const keydown = (event: KeyboardEvent) => {
-      if (lockedRef.current) {return;}
+      if (lockedRef.current || logoutInProgress.current) {return;}
       // Require same-document HTMLElement identity before focus/blur or keyboard handling.
       // oxlint-disable-next-line @nkzw/no-instanceof
       if (event.target instanceof HTMLElement && event.target.closest('input,textarea,[contenteditable]')) {return;}
@@ -405,13 +408,23 @@ function NotesApp({ offlineEntry, locked, onSessionExpired, onLogout }: { offlin
     setLifecycle(current => editorTransition(current, { type: 'close', key: active.key, retainReady }));
   };
   const logout = async () => {
-    if (unsaved.current) {return notify('Save your latest changes before signing out.');}
-    if (await pendingLocalChanges()) {return notify('Wait for your notes to finish syncing before signing out.');}
-    await api.logout(); clearPreparedDocuments();
-    const cleared = await clearLocalDataIfSynced();
-    if (cleared) {await clearShares();}
-    onLogout();
-    if (!cleared) {notify('Changes were saved during sign-out. Sign in to sync them.');}
+    if (logoutInProgress.current) {return;}
+    if (unsaved.current || activeEditorKeyRef.current || localWrites) {return notify('Save your latest changes before signing out.');}
+    logoutInProgress.current = true;
+    setSigningOut(true);
+    let signedOut = false;
+    try {
+      if (await pendingLocalChanges()) {return notify('Wait for your notes to finish syncing before signing out.');}
+      await api.logout(); signedOut = true;
+      clearPreparedDocuments();
+      if (await clearLocalDataIfSynced()) {await clearShares();}
+      else {notify('Changes were saved during sign-out. Sign in to sync them.');}
+    } catch {
+      notify(signedOut ? 'Signed out, but local cleanup did not finish.' : 'Could not sign out. Try again.');
+    } finally {
+      if (signedOut) {onLogout();}
+      else {logoutInProgress.current = false; setSigningOut(false);}
+    }
   };
 
   const status = localWrites ? { label: 'Saving…', copy: 'Saving the latest changes on this device.', icon: 'clock' as const } : syncStatus(syncState, pending);
@@ -420,11 +433,11 @@ function NotesApp({ offlineEntry, locked, onSessionExpired, onLogout }: { offlin
   const unsyncedCount = Object.keys(pendingNotes).length;
   const hasSyncFailures = Object.values(pendingNotes).some(note => note.error);
   const overviewLabel = unsyncedCount ? `${unsyncedCount} not synced` : status.label;
-  return <div ref={workspace} hidden={locked} inert={locked}>
+  return <div ref={workspace} hidden={locked} inert={locked || signingOut} aria-busy={signingOut}>
     <a href="#main" {...props(styles.skipLink)}>Skip to notes</a>
     <header {...props(styles.header)}><a href="/" aria-label="Shelf home" {...props(styles.brand)}><Brand/></a>
       <search {...props(styles.search)}><Icon name="search"/><input id="search" type="search" aria-label="Search notes" placeholder="Search your notes" value={query} onChange={event => setQuery(event.target.value)} {...props(styles.searchInput)}/><kbd {...props(styles.searchKey)}>F</kbd></search>
-      <div {...props(styles.accountActions)}><button type="button" data-testid="sync-overview" aria-label={overviewLabel} title={status.label} onClick={() => syncDialog.current?.showModal()} {...props(styles.syncButton, hasSyncFailures && styles.saveStatusWarning)}><Icon name={hasSyncFailures ? 'cloud-warning' : status.icon}/><span>{overviewLabel}</span></button><button type="button" onClick={() => void logout()} {...props(styles.signOutButton)}>Sign out</button></div>
+      <div {...props(styles.accountActions)}><button type="button" data-testid="sync-overview" aria-label={overviewLabel} title={status.label} onClick={() => syncDialog.current?.showModal()} {...props(styles.syncButton, hasSyncFailures && styles.saveStatusWarning)}><Icon name={hasSyncFailures ? 'cloud-warning' : status.icon}/><span>{overviewLabel}</span></button><button type="button" onClick={() => void logout()} {...props(styles.signOutButton)}>{signingOut ? 'Signing out…' : 'Sign out'}</button></div>
     </header>
     <main id="main" {...props(styles.workspace)}><section {...props(styles.pageHeading)}><h1 {...props(styles.h1)}>Your notes</h1></section>
       <nav aria-label="Create a note" {...props(styles.floatingCapture)}><button type="button" aria-label="Add an image or video" onClick={() => imageInput.current?.click()} {...props(styles.mobileButton)}><Icon name="image"/></button><AddAudio bottom onUpload={chooseAudio} onRecord={() => openEditor({ recording: true })}/><span {...props(styles.mobileDivider)}/><button type="button" onClick={() => openEditor({})} {...props(styles.mobileButton)}><Icon name="plus"/>New note</button></nav>

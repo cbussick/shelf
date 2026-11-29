@@ -30,6 +30,22 @@ async function pull(p: Page) {
   await p.getByTestId('sync-overview').click(); await p.getByRole('button', { name: 'Sync now' }).click();
 }
 
+test('sign-out stops admitting edits before the network round trip', async ({ page, request }) => {
+  await write(request, 'Original'); await open(page);
+  const box = await card(page, 'Original').boundingBox(); expect(box).not.toBeNull();
+  const wait = barrier();
+  await page.route('**/api/auth/logout', async route => {
+    const response = await route.fetch(); await wait.hold(); await route.fulfill({ response });
+  });
+  try {
+    await page.getByRole('button', { name: 'Sign out' }).click(); await wait.arrived;
+    await page.mouse.click(box!.x + box!.width / 2, box!.y + box!.height / 2);
+    await page.keyboard.press('n'); // A document shortcut must respect the same guard.
+    await expect(page.getByRole('textbox', { name: 'Title', exact: true })).toHaveCount(0);
+  } finally {wait.release();}
+  await expect(page.getByRole('textbox', { name: 'Password', exact: true })).toBeVisible();
+});
+
 test('sign-out preserves a checkpoint made after the empty queue check', async ({ page, context }) => {
   const b = await context.newPage(); await open(page); await open(b);
   const wait = barrier();
