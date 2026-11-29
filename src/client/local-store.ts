@@ -230,13 +230,24 @@ export async function saveLocalNote(value: {
   const current = parseOptionalNote(await notes.get(id));
   const existingOperation = parseOptionalOperation(await outbox.get(id));
   const baseNote = value.baseNote;
-  const changedElsewhere = !redirect.path.length && current && baseNote && contentKey(current) !== contentKey(baseNote);
+  // Routing carries attachment identities, not permission to overwrite the
+  // destination. Compare the editor's last checkpoint in destination space.
+  const baseline = baseNote && redirect.path.reduce((base, step) => {
+    if (base.id !== step.from) {return base;} // It may already be on a later fork.
+    const mapped = <T extends { id: string }>(items: Array<T>) => items.flatMap(item => {
+      const target = step.value.attachments[item.id];
+      return target === null ? [] : [{ ...item, id: target ?? item.id }];
+    });
+    // A fork starts as a local v0. Never transfer the source's version to it.
+    return { ...base, id: step.value.id, version: 0, title: conflictTitle(base.title), images: mapped(base.images), audio: mapped(base.audio) };
+  }, baseNote);
+  const changedElsewhere = current && baseline && contentKey(current) !== contentKey(baseline);
   if (changedElsewhere && existingOperation && existingOperation.editorSession !== value.editorSession) {
     throw new Error('This note changed in another tab. Copy your latest changes before reopening it.');
   }
   // A remote refresh must not silently advance an open editor's write version.
   // Acknowledgements with unchanged content can safely advance it, however.
-  const expectedVersion = existingOperation?.expectedVersion ?? (changedElsewhere && baseNote ? baseNote.version : current?.version ?? value.version ?? 0);
+  const expectedVersion = existingOperation?.expectedVersion ?? (changedElsewhere && baseline ? baseline.version : current?.version ?? value.version ?? 0);
   const currentImages = new Map(current?.images.map(image => [image.id, image]));
   // Reconcile upload metadata without discarding the editor's orientation.
   const reconciledImages = [...new Map(images.map(image => [image.id, {
@@ -716,12 +727,12 @@ const redirectKey = (session: string, id: string) => `editorRedirect:${session}:
 // Resolve under the caller's transaction: conflict retargeting and a queued
 // writer must serialize, including media prepared before the conflict committed.
 async function followRedirects(meta: MetaReader, id: string, session?: string) {
-  const path: Array<{ key: string; value: EditorRedirect }> = [];
+  const path: Array<{ from: string; key: string; value: EditorRedirect }> = [];
   if (session) {while (true) {
     const key = redirectKey(session, id);
     const value = editorRedirectSchema.optional().parse(await meta.get(key));
     if (!value) {break;}
-    path.push({ key, value });
+    path.push({ from: id, key, value });
     if (id === value.id) {break;} // A terminal tombstone fences writers already targeting the copy.
     id = value.id;
   }}

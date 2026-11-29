@@ -231,7 +231,8 @@ async function openShare(page: Page, request: APIRequestContext) {
   return (await readNotes(request))[0];
 }
 
-test('an editor reloaded before share conflict publication keeps writing the same fork', async ({ page, context, request }) => {
+async function reloadBeforeShareFork(page: Page, request: APIRequestContext) {
+  const context = page.context();
   const original = await openShare(page, request); await context.setOffline(true);
   const originalImages = original.images.map(image => image.id);
   await write(request, 'Remote', original.id, original.version, originalImages);
@@ -242,12 +243,33 @@ test('an editor reloaded before share conflict publication keeps writing the sam
   await expect(page.getByTestId('note-save-status')).toHaveText('Saved');
   const fork = (await readNotes(request)).find(n => n.id !== original.id)!;
   expect(fork.images).toHaveLength(1); expect(fork.images[0].id).not.toBe(originalImages[0]);
+  return { original, fork };
+}
+
+test('an editor reloaded before share conflict publication keeps writing the same fork', async ({ page, request }) => {
+  const { original, fork } = await reloadBeforeShareFork(page, request);
   await change(page, 'Still editing the fork'); await synced(page);
   const saved = await readNotes(request); expect(saved).toHaveLength(2);
   expect(saved.find(n => n.id === original.id)).toMatchObject({ title: 'Remote', images: original.images });
   const sameFork = saved.find(n => n.id === fork.id)!; expect(sameFork.title).toContain('Still editing the fork');
   expect(sameFork.images).toEqual(fork.images);
   expect(await (await request.get(sameFork.images[0].url)).body()).toEqual(await readFile('tests/fixtures/image.jpg'));
+});
+
+test('a title-only checkpoint preserves the independent fork body', async ({ page, context, request }) => {
+  const { original, fork } = await reloadBeforeShareFork(page, request);
+  const payload = { ...fork, body: 'Independent body', expectedVersion: fork.version, retainedImageIds: fork.images.map(i => i.id) };
+  expect((await request.put(`/api/notes/${fork.id}`, { multipart: { payload: JSON.stringify(payload) } })).status()).toBe(200);
+  const reader = await context.newPage(); await open(reader);
+  await expect.poll(async () => (await readReplica(reader)).notes.find(n => n.title === fork.title)?.version).toBe(2);
+  await reader.close();
+  await change(page, 'Stale title edit'); await synced(page);
+  const saved = await readNotes(request);
+  expect(saved.find(n => n.id === original.id)).toMatchObject({ title: 'Remote', images: original.images });
+  expect(saved.find(n => n.id === fork.id)?.body).toBe('Independent body');
+  const edit = saved.find(n => n.title.startsWith('Stale title edit'))!;
+  expect(edit.id).not.toBe(original.id);
+  expect(await (await request.get(edit.images[0].url)).body()).toEqual(await readFile('tests/fixtures/image.jpg'));
 });
 
 test('share reload after a conflict reopens the editable local fork', async ({ page, context, request }) => {
