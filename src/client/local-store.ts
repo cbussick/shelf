@@ -495,7 +495,16 @@ export async function syncNotes(onProgress?: () => Promise<void>, onUploadChange
           else {await transaction.objectStore('notes').delete(entry.noteId);}
           await transaction.objectStore('notes').put(copy.note);
           await transaction.objectStore('outbox').put({ ...copy.operation, editorSession: operation.editorSession });
-          if (operation.editorSession) {await transaction.objectStore('meta').put({ id: copy.note.id, attachments: copy.attachmentIds }, redirectKey(operation.editorSession, entry.noteId));}
+          const meta = transaction.objectStore('meta');
+          if (operation.editorSession) {await meta.put({ id: copy.note.id, attachments: copy.attachmentIds }, redirectKey(operation.editorSession, entry.noteId));}
+          // A share receipt follows the durable local work, not the remote
+          // original. Existing receipts are keyed by share ID (including ones
+          // created before upgrade), so visit only that namespace on a fork.
+          let receipt = await meta.openCursor(IDBKeyRange.bound('share:', 'share:\uffff'));
+          while (receipt) {
+            if (receipt.value === entry.noteId) {await receipt.update(copy.note.id);}
+            receipt = await receipt.continue();
+          }
           await transaction.done;
           await removeBlobs(latest);
           conflictCopies[entry.noteId] = copy.note.id;

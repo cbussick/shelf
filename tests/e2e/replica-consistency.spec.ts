@@ -5,8 +5,8 @@ import { test, expect } from '../fixtures/isolated-test';
 import { readNotes } from '../fixtures/note-responses';
 
 // Each case uses a disposable server. Barriers delay genuine HTTP replies.
-async function write(request: APIRequestContext, title: string, id = crypto.randomUUID(), expectedVersion = 0) {
-  const payload = { id, title, body: '', pinned: false, color: 'paper', expectedVersion, retainedImageIds: [] };
+async function write(request: APIRequestContext, title: string, id: string = crypto.randomUUID(), expectedVersion = 0, retainedImageIds: Array<string> = []) {
+  const payload = { id, title, body: '', pinned: false, color: 'paper', expectedVersion, retainedImageIds };
   expect((await request.put(`/api/notes/${id}`, { multipart: { payload: JSON.stringify(payload) } })).ok()).toBe(true);
   return id;
 }
@@ -214,7 +214,7 @@ test('a checkpointed note cleared before first upload syncs as an empty note', a
   await synced(page); expect((await readNotes(request)).map(n => [n.title,n.body])).toEqual([['','']]);
 });
 
-test('reloading a checkpointed share before closing reopens the same note', async ({ page, request }) => {
+async function openShare(page: Page, request: APIRequestContext) {
   await open(page); await page.evaluate(() => navigator.serviceWorker.ready); await page.reload();
   await expect.poll(() => page.evaluate(() => Boolean(navigator.serviceWorker.controller))).toBe(true);
   const url = await page.evaluate(async bytes => {
@@ -223,7 +223,28 @@ test('reloading a checkpointed share before closing reopens the same note', asyn
   }, [...await readFile('tests/fixtures/image.jpg')]);
   await page.goto(url); await expect.poll(async () => (await readNotes(request)).length).toBe(1);
   await expect(page.getByTestId('note-save-status')).toHaveText('Saved');
-  const [first] = await readNotes(request); await page.reload();
+  return (await readNotes(request))[0];
+}
+
+test('share reload after a conflict reopens the editable local fork', async ({ page, context, request }) => {
+  const first = await openShare(page, request); await context.setOffline(true);
+  await write(request, 'Remote', first.id, first.version, first.images.map(image => image.id));
+  await page.getByRole('textbox', { name: 'Title' }).fill('Local');
+  await expect.poll(async () => (await readReplica(page)).outbox.length).toBe(1);
+  await context.setOffline(false);
+  await expect.poll(async () => (await readNotes(request)).length).toBe(2);
+  await expect(page.getByTestId('note-save-status')).toHaveText('Saved');
+  const fork = (await readNotes(request)).find(n => n.id !== first.id)!;
+  expect(fork.title).toBe('Local (conflict copy)');
+  await page.reload(); await expect(page.getByRole('textbox', { name: 'Title' })).toHaveValue(fork.title);
+  await change(page, 'After fork'); await synced(page);
+  const notes = await readNotes(request); expect(notes).toHaveLength(2);
+  expect(notes.find(n => n.id === first.id)?.title).toBe('Remote');
+  expect(notes.find(n => n.id === fork.id)?.title).toBe('After fork');
+});
+
+test('reloading a checkpointed share before closing reopens the same note', async ({ page, request }) => {
+  const first = await openShare(page, request); await page.reload();
   await change(page, 'After replay'); await synced(page);
   expect((await readNotes(request)).map(n => [n.id,n.title,n.images.map(image => image.id)])).toEqual([[first.id,'After replay',first.images.map(image => image.id)]]);
 });
