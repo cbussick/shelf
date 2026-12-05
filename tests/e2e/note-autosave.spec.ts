@@ -1,4 +1,5 @@
 import { test, expect } from '../fixtures/isolated-test';
+import { readNotes } from '../fixtures/note-responses';
 
 for (const width of [390, 1024]) {
   test(`autosaves an open note and renders honest save states at ${width}px`, async ({ page, context }, testInfo) => {
@@ -119,18 +120,61 @@ for (const width of [390, 1024]) {
   });
 }
 
-test('never creates an empty draft or silently deletes an emptied existing note', async ({ page, request }) => {
+for (const dismissal of ['Escape after clearing', 'Close after blank paragraphs autosave']) {
+  test(`discards an autosaved new note on ${dismissal}`, async ({ page, request }) => {
+    await page.goto('/');
+    await page.getByRole('button', { name: 'New note' }).click();
+    const body = page.getByRole('textbox', { name: 'Note', exact: true });
+    await body.fill('Temporary text');
+    await expect(page.getByTestId('note-save-status')).toHaveText('Saved');
+    await body.press('ControlOrMeta+a');
+    await body.press('Backspace');
+    if (dismissal === 'Escape after clearing') {
+      await body.press('Escape');
+    } else {
+      await body.press('Enter');
+      await expect(page.getByTestId('note-save-status')).toHaveText('Saved');
+      await page.getByRole('button', { name: 'Close note' }).click();
+    }
+    await expect(page.getByRole('dialog', { name: 'Add note' })).not.toBeVisible();
+    await expect(page.getByRole('button', { name: /^Open note:/ })).toHaveCount(0);
+    await expect.poll(() => readNotes(request)).toEqual([]);
+  });
+}
+
+test('a horizontal rule alone is not an empty draft', async ({ page }) => {
   await page.goto('/');
   await page.getByRole('button', { name: 'New note' }).click();
+  const body = page.getByRole('textbox', { name: 'Note', exact: true });
+  await body.pressSequentially('---');
+  await expect(body.getByRole('separator')).toBeVisible();
   await page.getByRole('button', { name: 'Close note' }).click();
-  expect((await (await request.get('/api/notes')).json()).notes).toHaveLength(0);
+  await expect(page.getByRole('button', { name: 'Synced', exact: true })).toBeVisible();
+  await page.getByRole('button', { name: /^Open note:/ }).click();
+  await expect(body.getByRole('separator')).toBeVisible();
+});
+
+test('dismissing a cleared draft preserves an image added by another tab', async ({ page, context, request }) => {
+  await page.goto('/');
   await page.getByRole('button', { name: 'New note' }).click();
-  await page.getByRole('textbox', { name: 'Title' }).fill('Keep the empty note');
+  const body = page.getByRole('textbox', { name: 'Note', exact: true });
+  await body.fill('Shared draft');
   await expect(page.getByTestId('note-save-status')).toHaveText('Saved');
-  await page.getByRole('textbox', { name: 'Title' }).fill('');
-  await expect(page.getByTestId('note-save-status')).toHaveText('Saved');
-  await page.getByRole('button', { name: 'Close note' }).click();
-  expect((await (await request.get('/api/notes')).json()).notes).toHaveLength(1);
+
+  const other = await context.newPage();
+  await other.goto('/');
+  await other.getByRole('button', { name: 'Open note: Shared draft' }).click();
+  await other.locator('dialog[open] input[type=file][accept^="image/"]').setInputFiles('tests/fixtures/image.jpg');
+  await other.getByRole('button', { name: 'Close note' }).click();
+  await expect(other.getByRole('button', { name: 'Synced', exact: true })).toBeVisible();
+  const before = await readNotes(request);
+  expect(before[0].images).toHaveLength(1);
+
+  await body.fill('');
+  await body.press('Escape');
+  await expect(page.getByRole('dialog', { name: 'Add note' })).not.toBeVisible();
+  await expect(page.getByRole('button', { name: 'Synced', exact: true })).toBeVisible();
+  expect(await readNotes(request)).toEqual(before);
 });
 
 test('checkpoints an open offline draft before tab termination', async ({ page, context }) => {

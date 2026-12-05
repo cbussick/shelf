@@ -38,9 +38,9 @@ export type EditorValue = {
 
 export type EditorSyncState = 'waiting' | 'syncing' | 'synced' | 'offline' | 'error';
 
-export function Editor({ note, open = true, locked = false, syncState = 'waiting', syncError, initialImages = [], initialAudio = [], initialRecording = false, onSave, onDelete, onClose, onRetrySync, onDirtyChange }: {
+export function Editor({ note, open = true, locked = false, syncState = 'waiting', syncError, initialImages = [], initialAudio = [], initialRecording = false, onSave, onDelete, onDiscardDraft, onClose, onRetrySync, onDirtyChange }: {
   note?: LocalNote; open?: boolean; locked?: boolean; syncState?: EditorSyncState; syncError?: string; initialImages?: Array<File>; initialAudio?: Array<File>; initialRecording?: boolean; onSave: (value: EditorValue) => Promise<LocalNote>;
-  onDelete: (note: LocalNote, editorSession?: string) => Promise<void>; onClose: (retainReady?: boolean) => void;
+  onDelete: (note: LocalNote, editorSession: string) => Promise<void>; onDiscardDraft: (note: LocalNote, editorSession: string) => Promise<void>; onClose: (retainReady?: boolean) => void;
   onRetrySync?: () => void; onDirtyChange?: (dirty: boolean) => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
@@ -149,6 +149,9 @@ export function Editor({ note, open = true, locked = false, syncState = 'waiting
   }, []);
   const requestClose = () => {
     if (saving || deleting || recordingOpen) {return;}
+    // A checkpoint doesn't turn an Add dialog into an Edit dialog. Drain any
+    // in-flight first save before deciding whether there is a row to remove.
+    if (!note && emptyValue(value, bodyInput.current?.isBlank())) {void remove(onDiscardDraft); return;}
     if (!dirty && !checkpoint.saving) {return onClose(canRetainReady.current && Boolean(note) && bodyInput.current?.isReady());}
     if (saveFailed) {return discardDialog.current?.showModal();}
     void saveAndClose();
@@ -222,12 +225,12 @@ export function Editor({ note, open = true, locked = false, syncState = 'waiting
     if (await writer.flush()) {onClose();}
     else {setSaving(false);}
   };
-  const remove = async () => {
+  const remove = async (removeCommitted: typeof onDelete) => {
     setDeleting(true);
     await writer.stop(); // Fence queued checkpoints before deleting, including a first upload.
     try {
       const saved = writer.getSnapshot().committed;
-      if (saved) {await onDelete(saved, editorSession);}
+      if (saved) {await removeCommitted(saved, editorSession);}
       else {onClose();}
     } catch (error_) {
       setError(error_ instanceof Error ? error_.message : 'Could not delete this note.');
@@ -261,7 +264,7 @@ export function Editor({ note, open = true, locked = false, syncState = 'waiting
       backdropPress.current = false;
       if (startedOnBackdrop && isDialogBackdrop(event)) {requestClose();}
     }} {...props(styles.dialog, styles.editor, styles[color])}>
-      <div {...props(styles.editorForm)}>
+      <div inert={deleting} {...props(styles.editorForm)}>
         <header {...props(styles.editorHeader)}>
           {note && <div {...props(styles.noteTimestamps)}>
             <span>Created <time dateTime={note.createdAt}>{formatTimestamp(note.createdAt)}</time></span>
@@ -303,7 +306,7 @@ export function Editor({ note, open = true, locked = false, syncState = 'waiting
     {!locked && previewIndex !== null && gallery[previewIndex] && <ImagePreview gallery={gallery} index={previewIndex} onIndexChange={setPreviewIndex} onRotate={rotateImage} onRemove={() => requestImageRemoval(gallery[previewIndex].removal)} onClose={() => setPreviewIndex(null)}/>}
     <ConfirmDialog ref={removeImageDialog} title={`Remove this ${previewKind}?`} copy="This attachment will no longer be attached to this note." cancel={`Keep ${previewKind}`} confirm={`Remove ${previewKind}`} onConfirm={confirmImageRemoval}/>
     <ConfirmDialog ref={discardDialog} title="Close without saving?" copy="Your latest changes could not be saved. Closing will discard those changes, but will not delete an existing note." cancel="Keep editing" confirm="Close without saving" onConfirm={onClose}/>
-    <ConfirmDialog ref={deleteDialog} title="Delete this note?" copy="This is permanent. There’s no trash to come back to." cancel="Keep note" confirm="Delete note" onConfirm={remove}/>
+    <ConfirmDialog ref={deleteDialog} title="Delete this note?" copy="This is permanent. There’s no trash to come back to." cancel="Keep note" confirm="Delete note" onConfirm={() => remove(onDelete)}/>
   </>;
 }
 
@@ -418,8 +421,8 @@ function formatTimestamp(value: string) {
   return new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(value));
 }
 
-function emptyValue(value: EditorValue) {
-  return !value.title.trim() && !value.body.trim() && value.retainedImages.length + value.newImages.length + value.retainedAudio.length + value.newAudio.length === 0;
+function emptyValue(value: EditorValue, blankBody = !value.body.trim()) {
+  return blankBody && !value.title.trim() && value.retainedImages.length + value.newImages.length + value.retainedAudio.length + value.newAudio.length === 0;
 }
 
 function saveError(error: unknown) {

@@ -409,6 +409,12 @@ function NotesApp({ offlineEntry, locked, onSessionExpired, onLogout }: { offlin
     resetEditorStatus();
     setLifecycle(current => editorTransition(current, { type: 'close', key: active.key, retainReady }));
   };
+  const discardDraft = async (checkpoint: LocalNote, editorSession: string) => {
+    await persist(() => deleteLocalNote(checkpoint, editorSession, editor?.shareId, 'discard-draft'));
+    setNotes(await localNotes());
+    void synchronize();
+    await closeEditor();
+  };
   const logout = async () => {
     if (logoutInProgress.current) {return;}
     if (unsaved.current || activeEditorKeyRef.current || localWrites) {return notify('Save your latest changes before signing out.');}
@@ -450,7 +456,7 @@ function NotesApp({ offlineEntry, locked, onSessionExpired, onLogout }: { offlin
     <input ref={imageInput} type="file" accept={VISUAL_ACCEPT} multiple hidden onChange={event => { chooseImages(event.target.files); event.target.value = ''; }}/>
     {menu && <NoteContextMenu target={menu} onClose={closeMenu} onOpen={openNote} onPin={pin} onDelete={confirmDelete} onColor={(note, color) => { void changeColor(note, color); }}/>}
     <ConfirmDialog ref={deleteDialog} title="Delete this note?" copy="This is permanent. There’s no trash to come back to." cancel="Keep note" confirm="Delete note" onConfirm={() => { if (noteToDelete.current) {return remove(noteToDelete.current);} }}/>
-    {renderedEditor && <Editor key={activeEditorKey ?? parkedEditorKey} open={Boolean(editor)} note={renderedEditor.note} initialImages={renderedEditor.files} initialAudio={renderedEditor.audio} initialRecording={renderedEditor.recording} locked={locked} syncState={currentEditorSync} syncError={editorSyncError} onSave={save} onDelete={remove} onClose={retainReady => { void closeEditor(retainReady); }} onRetrySync={() => void synchronize()} onDirtyChange={setUnsaved}/>}
+    {renderedEditor && <Editor key={activeEditorKey ?? parkedEditorKey} open={Boolean(editor)} note={renderedEditor.note} initialImages={renderedEditor.files} initialAudio={renderedEditor.audio} initialRecording={renderedEditor.recording} locked={locked} syncState={currentEditorSync} syncError={editorSyncError} onSave={save} onDelete={remove} onDiscardDraft={discardDraft} onClose={retainReady => { void closeEditor(retainReady); }} onRetrySync={() => void synchronize()} onDirtyChange={setUnsaved}/>}
     <dialog ref={syncDialog} aria-labelledby="sync-title" {...props(styles.dialog, styles.smallDialog)}><Icon name={status.icon} width={32}/><h2 id="sync-title" {...props(styles.dialogTitle)}>{status.label}</h2><p {...props(styles.dialogCopy)}>{status.copy}</p>{syncError && <p role="alert" {...props(styles.syncError)}>{syncError}</p>}<div {...props(styles.dialogActions)}><button type="button" onClick={() => syncDialog.current?.close()} {...props(styles.secondary)}>Back</button><button type="button" onClick={() => { syncDialog.current?.close(); void synchronize(); }} {...props(styles.primary)}>Sync now</button></div></dialog>
   </div>;
 }

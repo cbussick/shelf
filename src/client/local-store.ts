@@ -349,7 +349,7 @@ export async function reorderLocalNotes(ids: Array<string>): Promise<void> {
   await transaction.done;
 }
 
-export async function deleteLocalNote(note: LocalNote, editorSession?: string, shareId?: string): Promise<void> {
+export async function deleteLocalNote(note: LocalNote, editorSession?: string, shareId?: string, mode: 'delete' | 'discard-draft' = 'delete'): Promise<void> {
   const database = await getDatabase();
   const transaction = database.transaction(['notes', 'outbox', 'blobs', 'meta'], 'readwrite');
   const redirect = await editorTarget(transaction.objectStore('meta'), note.id, editorSession, shareId);
@@ -358,6 +358,9 @@ export async function deleteLocalNote(note: LocalNote, editorSession?: string, s
   const outbox = transaction.objectStore('outbox');
   const current = parseOptionalNote(await notes.get(note.id));
   const operation = parseOptionalOperation(await outbox.get(note.id));
+  // Automatic dismissal owns only this draft checkpoint. Leave a newer edit
+  // or pending conflict alone rather than deleting somebody else's contents.
+  if (mode === 'discard-draft' && (!current || redirect.path.length || operation?.conflictOnly || operation?.retirementVersion !== undefined || contentKey(current) !== contentKey(note))) {return;}
   const attachments = current ?? (redirect.path.length ? { images: [], audio: [] } : note);
   const expectedVersion = operation?.retirementVersion ?? operation?.expectedVersion ?? current?.version ?? note.version;
   let recoveryMedia = operation?.recoveryMedia;

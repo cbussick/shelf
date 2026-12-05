@@ -53,7 +53,7 @@ function previewSelection(doc: ProseNode, anchor: number, head: number) {
 }
 
 type NoteEditor = ReturnType<typeof createNoteEditor>;
-export type RichTextHandle = { read: () => string; isReady: () => boolean; restartReading: () => void };
+export type RichTextHandle = { read: () => string; isBlank: () => boolean; isReady: () => boolean; restartReading: () => void };
 
 const tools: Array<{ format: Format; label: string; icon: Parameters<typeof Icon>[0]['name'] }> = [
   { format: 'heading', label: 'Heading', icon: 'heading' },
@@ -100,6 +100,14 @@ export function RichTextEditor({ initialValue, onChange, autoFocus, disabled, re
   const [linkError, setLinkError] = useState('');
   useImperativeHandle(ref, () => ({
     read: () => fallback.current?.value ?? instance.current?.read() ?? initial.current.initialValue,
+    isBlank: () => {
+      const doc = instance.current?.view().state.doc;
+      if (!doc) {return !(fallback.current?.value ?? initial.current.initialValue).trim();}
+      // Milkdown serializes blank paragraphs as <br />. Inspect the document,
+      // not its textContent: images, rules and checklists need no visible text.
+      return doc.children.every(block => block.type.name === 'paragraph' && block.children.every(node =>
+        node.type.name === 'hardbreak' || (node.isText && !node.marks.length && !node.text?.trim())));
+    },
     isReady: () => Boolean(instance.current && visible.current),
     restartReading: () => {
       const current = instance.current;
