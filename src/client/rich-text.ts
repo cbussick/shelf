@@ -15,6 +15,7 @@ import { Fragment } from '@milkdown/kit/prose/model';
 import type { Node as ProseNode } from '@milkdown/kit/prose/model';
 import { $prose, $view } from '@milkdown/kit/utils';
 
+import { safeNoteLink } from './note-link';
 import { documentGeneration, getPreparedDocument, installDocumentParser, parsePreparedNode, rememberDocument } from './prepared-documents';
 
 export const MAX_NOTE_BODY = 20_000;
@@ -188,13 +189,6 @@ export function activeFormats(state: EditorState): Array<Format> {
   const checked: unknown = listItem(state)?.attrs.checked;
   if (checked !== null && checked !== undefined) {active.push('task');}
   return active;
-}
-
-export function safeNoteLink(value: string): string | null {
-  try {
-    const url = new URL(value.trim());
-    return ['https:', 'http:', 'mailto:'].includes(url.protocol) ? url.href : null;
-  } catch { return null; }
 }
 
 function imagePlaceholderAttributes(attrs: { src?: string; alt?: string; title?: string }) {

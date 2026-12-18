@@ -1,7 +1,13 @@
-export type TextPart = { text: string; href?: string };
+export type TextPart = {
+  text: string;
+  href?: string;
+  strong?: boolean;
+  emphasis?: boolean;
+  strike?: boolean;
+  code?: boolean;
+};
 
 export function linkParts(text: string, maxCharacters?: number): Array<TextPart> {
-  if (maxCharacters !== undefined && (!Number.isSafeInteger(maxCharacters) || maxCharacters < 0)) {throw new RangeError('Preview length must be a non-negative integer.');}
   const parts: Array<TextPart> = [];
   const matches = /(?:https?:\/\/|www\.)[^\s<>"']+/gi;
   let end = 0;
@@ -20,7 +26,13 @@ export function linkParts(text: string, maxCharacters?: number): Array<TextPart>
     } catch { /* Leave malformed URLs as text. */ }
   }
   if (end < text.length) {parts.push({ text: text.slice(end) });}
-  if (maxCharacters === undefined || text.length <= maxCharacters) {return parts;}
+  return maxCharacters === undefined ? parts : clipParts(parts, maxCharacters);
+}
+
+export function clipParts(parts: Array<TextPart>, maxCharacters: number): Array<TextPart> {
+  if (!Number.isSafeInteger(maxCharacters) || maxCharacters < 0) {throw new RangeError('Preview length must be a non-negative integer.');}
+  const text = parts.map(part => part.text).join('');
+  if (text.length <= maxCharacters) {return parts;}
   if (maxCharacters === 0) {return [];}
   // Clip presentation only. A partially displayed URL keeps its complete href,
   // and the ellipsis stays outside the anchor. Never split a surrogate pair.

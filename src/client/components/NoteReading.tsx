@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef } from 'react';
 import type { PreparedNode } from '../prepared-documents';
-import { safeNoteLink } from '../rich-text';
+import { safeNoteLink } from '../note-link';
 
 const markTags = new Map(Object.entries({ strong: 'strong', emphasis: 'em', inlineCode: 'code', strike_through: 'del' }));
 

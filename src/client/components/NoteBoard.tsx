@@ -206,7 +206,7 @@ function NoteCard({ note, sync, uploading, onCardClick, onPin, onContextMenu, dr
   const titleParts = linkParts(note.title);
   // CSS line-clamping alone still lays out/exposes the entire document. Keep
   // compact card DOM and accessible names; opening/search/save use the source.
-  const bodyParts = useMemo(() => linkParts(noteExcerpt(note.body), 512), [note.body]);
+  const bodyParts = useMemo(() => noteExcerpt(note.body), [note.body]);
   const caption = note.title || bodyParts.map(part => part.text).join('') || image?.alt || note.audio[0]?.name || 'Image note';
   const label = linkParts(caption, 512).map(part => part.text).join('');
   const hasLinks = [...titleParts, ...bodyParts].some(part => part.href);

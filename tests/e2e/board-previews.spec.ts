@@ -41,6 +41,19 @@ test('full-board cards and labels are bounded while search/open/reorder preserve
   expect(requireNote(notes, (note: { id: string }) => note.id === tiny).body).toBe('ab\n');
 });
 
+test('cards keep Markdown emphasis and linked labels without exposing markup in the open button', async ({ page }) => {
+  const id = crypto.randomUUID();
+  const body = 'Magnete?\n\n**!!! Oder vllt auch zusätzlich**: *Konoha*\n\n[Read **more**](https://example.org/guide)';
+  expect((await page.request.put(`/api/notes/${id}`, { multipart: { payload: JSON.stringify({ id, title: '', body, color: 'paper', pinned: false, expectedVersion: 0, retainedImageIds: [], retainedAudioIds: [] }) } })).ok()).toBe(true);
+  await page.goto('/');
+  const item = page.locator(`[data-item-id="${id}"]`);
+  await expect(item.locator('strong').first()).toHaveText('!!! Oder vllt auch zusätzlich');
+  await expect(item.locator('strong').first()).toHaveCSS('font-weight', '700');
+  await expect(item.locator('em')).toHaveText('Konoha');
+  await expect(item.getByRole('link', { name: 'Read more' })).toHaveAttribute('href', 'https://example.org/guide');
+  await expect(item.locator('[data-note-id]')).toHaveAccessibleName('Open note: Magnete? !!! Oder vllt auch zusätzlich: Konoha Read more');
+});
+
 test('a clipped preview link retains its full target and never mounts the rest of the body', async ({ page }) => {
   const id = crypto.randomUUID();
   const url = 'https://example.org/' + 'segment'.repeat(120);
